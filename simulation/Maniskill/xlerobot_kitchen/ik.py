@@ -3,8 +3,12 @@
 Gripper frame facts (``Fixed_Jaw`` link, measured from the URDF at zero qpos):
   * local -y is the approach direction (finger tip is ~0.097 m along -y)
   * local -x is the jaw opening direction (moving jaw swings towards -x)
-A 5-DoF arm can reach any *top-down* grasp: pan selects the arm plane, pitch/elbow/
-wrist-pitch place the tool in that plane with a vertical approach, wrist-roll sets yaw.
+A 5-DoF arm can only realise approach directions inside its vertical arm plane (the plane
+through the pan axis and the target). ``grasp_rotation`` builds such an orientation: approach
+tilted down by ``pitch`` (90 deg = top-down) towards the target, closing axis horizontal and
+perpendicular to the arm plane (rolled by ``roll`` about the approach axis).
+At a 0.92 m counter top-down grasps are mostly out of reach for XLeRobot, so
+``ArmIK.solve_grasp`` tries pitches from steep to shallow and keeps the steepest feasible one.
 """
 
 from __future__ import annotations
@@ -19,9 +23,10 @@ from .kitchen_env import ARM1, ARM2, QPOS_NAMES
 TCP_LOCAL = sapien.Pose([-0.012, -0.080, 0.0])
 
 ARMS = {
-    "right": dict(link="Fixed_Jaw", joints=ARM1, jaw="Jaw"),
-    "left": dict(link="Fixed_Jaw_2", joints=ARM2, jaw="Jaw_2"),
+    "right": dict(link="Fixed_Jaw", joints=ARM1, jaw="Jaw", shoulder="Rotation_Pitch"),
+    "left": dict(link="Fixed_Jaw_2", joints=ARM2, jaw="Jaw_2", shoulder="Rotation_Pitch_2"),
 }
+PITCHES_DEG = (80, 70, 60, 50, 40, 30, 20, 10)
 
 
 def top_down_rotation(yaw: float) -> np.ndarray:
@@ -30,6 +35,24 @@ def top_down_rotation(yaw: float) -> np.ndarray:
     y = np.array([0.0, 0.0, 1.0])
     z = np.cross(x, y)
     return np.stack([x, y, z], axis=1)
+
+
+def grasp_rotation(horiz_dir, pitch: float, roll: float = 0.0) -> np.ndarray:
+    """Fixed_Jaw orientation: approach (-y) = horizontal ``horiz_dir`` tilted down by ``pitch``."""
+    h = np.array([horiz_dir[0], horiz_dir[1], 0.0])
+    h /= np.linalg.norm(h)
+    a = np.cos(pitch) * h + np.array([0, 0, -np.sin(pitch)])  # approach
+    c = np.array([-h[1], h[0], 0.0])  # closing axis, horizontal, normal to arm plane
+    if roll:
+        c = np.cos(roll) * c + np.sin(roll) * np.cross(a, c)
+    y = -a
+    z = np.cross(c, y)
+    return np.stack([c, y, z], axis=1)
+
+
+def tool_pose(pos, rot: np.ndarray) -> sapien.Pose:
+    """Fixed_Jaw world pose that puts the TCP at ``pos`` with orientation ``rot``."""
+    return sapien.Pose(np.asarray(pos, dtype=np.float64), mat2quat(rot)) * TCP_LOCAL.inv()
 
 
 def tcp_target(pos, yaw: float) -> sapien.Pose:
@@ -48,6 +71,7 @@ class ArmIK:
         self.pm = art.create_pinocchio_model()
         links = art.get_links()
         self.link_idx = next(i for i, l in enumerate(links) if l.entity.name == spec["link"])
+        self.shoulder_idx = next(i for i, l in enumerate(links) if l.entity.name == spec["shoulder"])
         self.qidx = np.array([QPOS_NAMES.index(n) for n in spec["joints"]])
         self.jaw_idx = QPOS_NAMES.index(spec["jaw"])
         self.mask = np.zeros(len(QPOS_NAMES), dtype=np.int32)
@@ -88,6 +112,53 @@ class ArmIK:
             if best[1]:
                 break
         return best
+
+    def shoulder_xy(self, qpos) -> np.ndarray:
+        self.pm.compute_forward_kinematics(np.asarray(qpos, dtype=np.float64))
+        return (self.root_pose() * self.pm.get_link_pose(self.shoulder_idx)).p[:2]
+
+    def solve_grasp(self, tcp_pos, q_init, pitches_deg=PITCHES_DEG, roll=0.0, restarts=3, rng=None):
+        """Steepest feasible in-plane grasp at ``tcp_pos``.
+
+        Returns (qpos, pitch_deg, approach_dir) or (None, None, None).
+        """
+        d = np.asarray(tcp_pos[:2]) - self.shoulder_xy(q_init)
+        # The TCP sits TCP_LOCAL.x off the Fixed_Jaw origin along the closing axis, i.e. out of
+        # the arm plane when the closing axis is horizontal. Rotate the plane direction so the
+        # wrist stays in-plane: with c = rot90(h), d . c = TCP_LOCAL.x  =>  sin(th) = -x / |d|.
+        th = np.arcsin(np.clip(-TCP_LOCAL.p[0] / max(np.linalg.norm(d), 1e-6), -1, 1))
+        h = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ d
+        for pd in pitches_deg:
+            rot = grasp_rotation(h, np.deg2rad(pd), roll)
+            q, ok, _ = self.solve(tool_pose(tcp_pos, rot), q_init, restarts=restarts, rng=rng)
+            if ok:
+                return q, pd, -rot[:, 1]
+        return None, None, None
+
+    def plan_grasp(self, tcp_pos, q_init, back=0.06, pitches_deg=PITCHES_DEG, roll=0.0, rng=None):
+        """Steepest pitch for which both the grasp and a pre-grasp ``back`` m up the approach
+        line are feasible (the steepest grasp alone often sits on a joint limit).
+
+        Returns dict(q_pre, q_grasp, pitch, approach) or None.
+        """
+        for pd in pitches_deg:
+            qg, _, appr = self.solve_grasp(tcp_pos, q_init, pitches_deg=(pd,), roll=roll, rng=rng)
+            if qg is None:
+                continue
+            qp = self.solve_line(tcp_pos, appr, pd, qg, back=back, roll=roll, rng=rng)
+            if qp is not None:
+                return dict(q_pre=qp, q_grasp=qg, pitch=pd, approach=appr)
+        return None
+
+    def solve_line(self, tcp_pos, approach, pitch_deg, q_init, back: float, roll=0.0, restarts=3, rng=None):
+        """Same orientation as a grasp at ``tcp_pos``, but backed off ``back`` m along the approach."""
+        d = np.asarray(tcp_pos[:2]) - self.shoulder_xy(q_init)
+        th = np.arcsin(np.clip(-TCP_LOCAL.p[0] / max(np.linalg.norm(d), 1e-6), -1, 1))
+        h = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ d
+        rot = grasp_rotation(h, np.deg2rad(pitch_deg), roll)
+        pos = np.asarray(tcp_pos, dtype=np.float64) - back * np.asarray(approach)
+        q, ok, _ = self.solve(tool_pose(pos, rot), q_init, restarts=restarts, rng=rng)
+        return q if ok else None
 
     def _err(self, q, target_world):
         cur = self.fk(q)

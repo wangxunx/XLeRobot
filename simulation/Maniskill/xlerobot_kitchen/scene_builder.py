@@ -24,11 +24,13 @@ from mani_skill.utils.structs.pose import Pose
 
 from .geometry import raycast, yaw_of, yaw_quat
 
-ROBOT_UID = "xlerobot"
+ROBOT_UID = "xlerobot_front"  # default: front-mount arms (matches the real robot)
+XLE_UIDS = ("xlerobot_front", "xlerobot")
 # Initial guess (robot origin -> counter front edge); refined per scene by raycast.
-rc_sb.ROBOT_FRONT_FACING_SIZE.setdefault(ROBOT_UID, 0.45)
+for _uid in XLE_UIDS:
+    rc_sb.ROBOT_FRONT_FACING_SIZE.setdefault(_uid, 0.45)
 
-CART_FRONT_X = 0.196  # front of the cart collision mesh in the base frame (measured from URDF)
+CART_FRONT_X = 0.196  # front of the cart collision mesh in the base frame (same for both mounts)
 CART_CLEARANCE = 0.01  # gap kept between cart front and cabinet face
 FIXTURE_BITS = range(21, 32)  # RoboCasa: actor bit 21, fixtures 22..30, floor 21..31
 
@@ -55,7 +57,7 @@ class XLeRobotRoboCasaSceneBuilder(rc_sb.RoboCasaSceneBuilder):
         self.counter_face_dist = []
         super().build(build_config_idxs)
         agent = self.env.agent
-        if agent is None or self.env.robot_uids != ROBOT_UID:
+        if agent is None or self.env.robot_uids not in XLE_UIDS:
             return
         for name in ("base_link", "top_base_link"):
             link = next(l for l in agent.robot.get_links() if l.name == name)
@@ -112,7 +114,7 @@ class XLeRobotRoboCasaSceneBuilder(rc_sb.RoboCasaSceneBuilder):
 
     # ---- episode init ------------------------------------------------------------------
     def initialize(self, env_idx: torch.Tensor, init_config_idxs=None):
-        if self.env.robot_uids != ROBOT_UID:
+        if self.env.robot_uids not in XLE_UIDS:
             return super().initialize(env_idx, init_config_idxs)
         env = self.env
         with torch.device(env.device):

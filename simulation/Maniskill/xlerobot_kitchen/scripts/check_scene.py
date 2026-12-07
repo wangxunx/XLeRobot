@@ -3,7 +3,8 @@
 For N random kitchens:
   * robot is placed and holds still; arms do not touch fixtures at the start pose
   * counter top in front of the robot is probed by raycast; every flat counter cell is
-    tested with top-down IK (pre-grasp +10 cm and grasp +2 cm) for the nearer arm
+    tested with the steepest feasible in-plane grasp (TCP 3 cm above the top, plus a
+    pre-grasp 6 cm back along the approach axis) for the nearer arm
 Prints reachability per forward distance x (robot frame) and saves head-camera images.
 
   python check_scene.py --n 20 --out /tmp/xle_m1
@@ -21,7 +22,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import xlerobot_kitchen  # noqa: E402,F401
 from xlerobot_kitchen.geometry import raycast, yaw_of  # noqa: E402
-from xlerobot_kitchen.ik import ArmIK, tcp_target  # noqa: E402
+from xlerobot_kitchen.ik import ArmIK  # noqa: E402
 
 XS = np.round(np.arange(0.18, 0.425, 0.02), 3)
 YS = np.round(np.arange(-0.36, 0.365, 0.04), 3)
@@ -53,18 +54,19 @@ def main():
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--out", default="/tmp/xle_m1")
     ap.add_argument("--head-tilt", type=float, default=0.6)
+    ap.add_argument("--robot", default="xlerobot_front", choices=["xlerobot_front", "xlerobot"])
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    env = gym.make("XLeKitchen-Empty-v1", sim_backend="cpu", obs_mode="rgb",
+    env = gym.make("XLeKitchen-Empty-v1", sim_backend="cpu", obs_mode="rgb", robot_uids=args.robot,
                    control_mode="pd_joint_pos_dual_arm", head_tilt=args.head_tilt)
     u = env.unwrapped
     global ROBOT_LINKS
-    ROBOT_LINKS = {l.entity.name for l in u.agent.robot._objs[0].get_links()}
-    ik = {a: ArmIK(env, a) for a in ("right", "left")}
+    ROBOT_LINKS = {l.entity.name for l in u.agent.robot._objs[0].get_links()}  # names are stable
 
     reach = np.zeros((len(XS), 2))  # [reachable, valid counter cells]
+    pitch_hist = [[] for _ in XS]
     tops, contacts_bad, hit_names = [], 0, {}
     t0 = time.time()
     for seed in range(args.n):
@@ -72,6 +74,7 @@ def main():
         a = u.hold_action()
         for _ in range(15):
             obs, *_ = env.step(a)
+        ik = {a: ArmIK(env, a) for a in ("right", "left")}  # reconfigure rebuilds the robot
         bad = arm_fixture_contacts(env)
         contacts_bad += bool(bad)
         p = u.agent.robot.pose.p[0].numpy().astype(np.float64)
@@ -91,28 +94,26 @@ def main():
         top = float(np.median(zs[(zs > 0.7) & (zs < 1.1)])) if len(zs) else np.nan
         tops.append(top)
         for (i, y), (w, name) in cells.items():
-            if abs(w[2] - top) > 0.005 or not name.startswith("counter"):
+            if abs(w[2] - top) > 0.005 or not ("counter" in name or "island" in name):
                 continue  # sink, stove, accessory or off-counter
             reach[i, 1] += 1
             arm = "right" if y < 0 else "left"
-            ok_all = True
-            for dz in (0.10, 0.02):
-                tgt = tcp_target([w[0], w[1], top + dz], yaw + np.pi / 2)
-                qs, ok, _ = ik[arm].solve(tgt, q, restarts=3)
-                ok_all &= ok
-                if not ok:
-                    break
-            reach[i, 0] += ok_all
+            g = [w[0], w[1], top + 0.03]
+            plan = ik[arm].plan_grasp(g, q, back=0.06)  # pre-grasp 6 cm up the approach line
+            if plan is not None:
+                reach[i, 0] += 1
+                pitch_hist[i].append(plan["pitch"])
         Image.fromarray(obs["sensor_data"]["fetch_head"]["rgb"][0].numpy()).save(out / f"head_{seed:02d}.png")
         print(f"seed {seed:2d} ref={ref:28s} top={top:.3f} arm-fixture contacts={len(bad)} "
               f"robot=({p[0]:.2f},{p[1]:.2f},{np.rad2deg(yaw):.0f}deg)")
     print(f"\n{args.n} kitchens in {time.time() - t0:.0f}s; arm/fixture contact at start: {contacts_bad}")
     print(f"counter top z: min {np.nanmin(tops):.3f} median {np.nanmedian(tops):.3f} max {np.nanmax(tops):.3f}")
     print("hit entity prefixes:", dict(sorted(hit_names.items(), key=lambda kv: -kv[1])[:8]))
-    print("x(m)  reachable/valid  rate")
+    print("x(m)  reachable/valid  rate   grasp pitch deg (median)")
     for i, x in enumerate(XS):
         n_ok, n = reach[i]
-        print(f"{x:.2f}  {int(n_ok):4d}/{int(n):4d}   {n_ok / max(n, 1):.2f}")
+        med = f"{np.median(pitch_hist[i]):.0f}" if pitch_hist[i] else "-"
+        print(f"{x:.2f}  {int(n_ok):4d}/{int(n):4d}   {n_ok / max(n, 1):.2f}   {med}")
 
 
 if __name__ == "__main__":

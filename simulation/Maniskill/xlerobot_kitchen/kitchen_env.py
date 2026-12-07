@@ -15,7 +15,8 @@ from mani_skill.utils import sapien_utils
 from mani_skill.utils.registration import register_env
 from mani_skill.utils.structs.types import SimConfig
 
-from .scene_builder import ROBOT_UID, XLeRobotRoboCasaSceneBuilder
+from . import robot as _robot  # noqa: F401  (registers the xlerobot_front agent)
+from .scene_builder import ROBOT_UID, XLE_UIDS, XLeRobotRoboCasaSceneBuilder
 
 # Active-joint order of the xlerobot articulation (mani_skill 3.0.1):
 QPOS_NAMES = [
@@ -28,6 +29,14 @@ QPOS_NAMES = [
 QIDX = {n: i for i, n in enumerate(QPOS_NAMES)}
 ARM1 = ["Rotation", "Pitch", "Elbow", "Wrist_Pitch", "Wrist_Roll"]  # right arm (y < 0)
 ARM2 = ["Rotation_2", "Pitch_2", "Elbow_2", "Wrist_Pitch_2", "Wrist_Roll_2"]  # left arm
+
+# Start pose for the front-mount robot (IK, see scripts/check_scene.py): TCPs at
+# (x=0.24, y=-/+0.16, z=1.04) in the base frame, 30 deg approach, i.e. ~12 cm above a 0.92 m
+# counter just past its edge. Left arm = right arm with pan and wrist-roll negated.
+# The stock "rest" keyframe folds the arms into the arm bases (self-collision) and, with the
+# front mount, into the counter.
+_READY_RIGHT = dict(Rotation=0.114, Pitch=2.326, Elbow=1.070, Wrist_Pitch=1.779, Wrist_Roll=1.571)
+READY_ARMS = {**_READY_RIGHT, **{f"{k}_2": (-v if k in ("Rotation", "Wrist_Roll") else v) for k, v in _READY_RIGHT.items()}}
 
 CONTROL_FREQ = 30  # matches the LeRobot dataset fps
 SIM_FREQ = 120
@@ -43,7 +52,7 @@ GRIPPER_ACTION_SCALE = 20.0  # stock gripper controller maps action [-1, 1] -> t
 
 @register_env("XLeKitchen-Empty-v1", max_episode_steps=600, asset_download_ids=["RoboCasa", "xlerobot"])
 class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
-    SUPPORTED_ROBOTS = [ROBOT_UID]
+    SUPPORTED_ROBOTS = list(XLE_UIDS)
     SUPPORTED_REWARD_MODES = ["none", "sparse"]
 
     def __init__(
@@ -52,7 +61,7 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
         robot_uids=ROBOT_UID,
         robot_pose_jitter=(0.02, np.deg2rad(3.0)),
         along_counter_range=0.25,
-        head_tilt=0.0,
+        head_tilt=0.6,  # rad, positive looks down at the counter
         **kwargs,
     ):
         self.robot_pose_jitter = robot_pose_jitter
@@ -125,6 +134,10 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
 
     def start_qpos(self) -> np.ndarray:
         q = np.array(self.agent.keyframes["rest"].qpos, dtype=np.float32).copy()
+        if self.robot_uids == "xlerobot_front":
+            for name, v in READY_ARMS.items():
+                q[QIDX[name]] = v
+            q[QIDX["Jaw"]] = q[QIDX["Jaw_2"]] = 0.0
         q[QIDX["head_tilt_joint"]] = self.head_tilt
         return q
 

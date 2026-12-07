@@ -18,6 +18,20 @@ from mani_skill.utils.structs.types import SimConfig
 
 from . import robot as _robot  # noqa: F401  (registers the xlerobot_front agent)
 from .scene_builder import ROBOT_UID, XLE_UIDS, XLeRobotRoboCasaSceneBuilder
+import mani_skill.envs.utils.system.backend as _ms_backend
+
+# AMD GPUs are selected by PCI bus ("pci:43" = 0000:43:00.0) since CUDA is unavailable;
+# mani_skill 3.0.1 splits the backend string on ":" and would drop the bus, so keep "pci:*" whole.
+_orig_parse_backend_device_id = _ms_backend.parse_backend_device_id
+
+
+def _parse_backend_device_id(backend):
+    if isinstance(backend, str) and backend.startswith("pci:"):
+        return backend, None
+    return _orig_parse_backend_device_id(backend)
+
+
+_ms_backend.parse_backend_device_id = _parse_backend_device_id
 
 # Active-joint order of the xlerobot articulation (mani_skill 3.0.1):
 QPOS_NAMES = [

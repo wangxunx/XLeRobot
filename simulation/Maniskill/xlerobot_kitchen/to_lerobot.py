@@ -1,0 +1,353 @@
+"""Render collected kitchen episodes and write a LeRobot v2.1 dataset.
+
+openpi (the pi0.5 training code used here) pins lerobot @ 0cf8648, whose dataset format is
+v2.1 and which requires gymnasium 0.29 (ManiSkill needs gymnasium >= 1.0), so this script
+writes the v2.1 layout directly; ``scripts/validate_lerobot.py`` then loads the result with
+the pinned lerobot in its own venv.
+
+For every saved episode (collect.py output) the kitchen is rebuilt from its seed, each
+recorded env state is restored and the three robot cameras are rendered. State / action are
+mapped to the real XLeRobot keys and units with joint_map.yaml (degrees, gripper 0..100).
+
+  <out>/meta/info.json, episodes.jsonl, tasks.jsonl, episodes_stats.jsonl
+  <out>/data/chunk-000/episode_000000.parquet
+  <out>/videos/chunk-000/observation.images.head/episode_000000.mp4  (AV1, as lerobot)
+
+  python to_lerobot.py --raw /data/raw/fruit /data/raw/bread --out /data/lerobot/xle_kitchen --workers 16
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import multiprocessing as mp
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+HERE = Path(__file__).resolve().parent
+FPS = 30
+CHUNK = 1000
+CODEBASE_VERSION = "v2.1"
+ROBOT_TYPE = "xlerobot"
+
+
+# ------------------------------------------------------------------ joint mapping
+class JointMap:
+    def __init__(self, path=HERE / "joint_map.yaml"):
+        cfg = yaml.safe_load(Path(path).read_text())
+        self.keys = cfg["keys"]
+        self.names = [k["key"] for k in self.keys]
+        self.cameras = cfg["cameras"]
+        self.jaw_open = float(cfg["jaw_open_rad"])
+
+    def _joint(self, spec, rad):
+        return spec["sign"] * (np.degrees(rad) - spec["offset_deg"])
+
+    def state(self, qpos, qvel, qidx) -> np.ndarray:
+        yaw = qpos[qidx["root_z_rotation_joint"]]
+        vx, vy = qvel[qidx["root_x_axis_joint"]], qvel[qidx["root_y_axis_joint"]]
+        base = dict(base_forward=np.cos(yaw) * vx + np.sin(yaw) * vy,
+                    base_lateral=-np.sin(yaw) * vx + np.cos(yaw) * vy,
+                    base_yaw=np.degrees(qvel[qidx["root_z_rotation_joint"]]))
+        return self._vector(lambda s: qpos[qidx[s]], base)
+
+    def action(self, a, qpos, qidx) -> np.ndarray:
+        """Controller action (pd_joint_pos_dual_arm, 16) -> real action layout (17)."""
+        from xlerobot_kitchen.kitchen_env import ARM1, ARM2, GRIPPER_ACTION_SCALE, JAW_RANGE
+
+        target = {n: a[i] for i, n in enumerate(ARM1)}
+        target.update({n: a[5 + i] for i, n in enumerate(ARM2)})
+        target["Jaw"] = np.clip(a[10] * GRIPPER_ACTION_SCALE, *JAW_RANGE)
+        target["Jaw_2"] = np.clip(a[11] * GRIPPER_ACTION_SCALE, *JAW_RANGE)
+        # head: normalised delta controller ([-1, 1] -> +-0.1 rad) around the current position
+        target["head_pan_joint"] = qpos[qidx["head_pan_joint"]] + 0.1 * a[12]
+        target["head_tilt_joint"] = qpos[qidx["head_tilt_joint"]] + 0.1 * a[13]
+        base = dict(base_forward=a[14], base_lateral=0.0, base_yaw=np.degrees(a[15]))
+        return self._vector(lambda s: target[s], base)
+
+    def _vector(self, get, base) -> np.ndarray:
+        out = np.zeros(len(self.keys), dtype=np.float32)
+        for i, spec in enumerate(self.keys):
+            if spec["kind"] == "joint":
+                out[i] = self._joint(spec, get(spec["sim"]))
+            elif spec["kind"] == "gripper":
+                out[i] = np.clip(100.0 * get(spec["sim"]) / self.jaw_open, 0.0, 100.0)
+            else:
+                out[i] = base[spec["sim"]]
+        return out
+
+
+# ------------------------------------------------------------------ helpers
+def pick_render_device() -> str:
+    """Idle AMD GPU by PCI bus (VRAM < 5 %, use < 10 %); the machine is shared."""
+    try:
+        out = subprocess.run(["rocm-smi", "--showbus", "--showuse", "--showmemuse"],
+                             capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return "cpu"
+    import re
+
+    bus = dict(re.findall(r"GPU\[(\d+)\]\s*:\s*PCI Bus:\s*([0-9A-Fa-f:.]+)", out))
+    use = dict(re.findall(r"GPU\[(\d+)\]\s*:\s*GPU use \(%\):\s*(\d+)", out))
+    vram = dict(re.findall(r"GPU\[(\d+)\]\s*:\s*GPU Memory Allocated \(VRAM%\):\s*(\d+)", out))
+    for g in sorted(bus, key=int):
+        if int(use.get(g, 100)) < 10 and int(vram.get(g, 100)) < 5:
+            return f"pci:{bus[g].split(':')[1].lower()}"  # SAPIEN short form: pci:<bus hex>
+    return "cpu"
+
+
+def h5_group_to_dict(g):
+    import h5py
+
+    return {k: (h5_group_to_dict(v) if isinstance(v, h5py.Group) else v[()]) for k, v in g.items()}
+
+
+def index_state(d, t):
+    return {k: (index_state(v, t) if isinstance(v, dict) else v[t][None]) for k, v in d.items()}
+
+
+def vec_stats(x: np.ndarray) -> dict:
+    x = x.reshape(len(x), -1).astype(np.float64)
+    return dict(min=x.min(0).tolist(), max=x.max(0).tolist(), mean=x.mean(0).tolist(),
+                std=x.std(0).tolist(), count=[int(len(x))])
+
+
+def image_stats(frames: list[np.ndarray]) -> dict:
+    """Per-channel stats of frames scaled to [0, 1], shaped (3, 1, 1) like lerobot."""
+    x = np.stack(frames[:: max(1, len(frames) // 100)]).astype(np.float64) / 255.0  # (n, H, W, 3)
+    c = lambda v: [[[float(e)]] for e in v]  # noqa: E731
+    return dict(min=c(x.min((0, 1, 2))), max=c(x.max((0, 1, 2))), mean=c(x.mean((0, 1, 2))),
+                std=c(x.std((0, 1, 2))), count=[int(len(frames))])
+
+
+GOP = 10  # lerobot uses 2 (fastest seeking); 10 cuts the size ~3x and still seeks quickly
+
+
+def encode_video(frames: list[np.ndarray], path: Path, fps: int = FPS):
+    """AV1 / yuv420p / CRF 30 like lerobot v2.1, with a longer GOP to save disk."""
+    import av
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames[0].shape[:2]
+    with av.open(str(path), "w") as c:
+        s = c.add_stream("libsvtav1", rate=fps)
+        s.width, s.height, s.pix_fmt = w, h, "yuv420p"
+        s.options = {"crf": "30", "g": str(GOP), "preset": "10"}
+        for f in frames:
+            for pkt in s.encode(av.VideoFrame.from_ndarray(f, format="rgb24")):
+                c.mux(pkt)
+        for pkt in s.encode():
+            c.mux(pkt)
+
+
+# ------------------------------------------------------------------ episodes
+def list_episodes(raw_dirs):
+    eps = []
+    for raw in raw_dirs:
+        for wdir in sorted(Path(raw).glob("w*")):
+            if not (wdir / "traj.json").exists():
+                continue
+            info = json.loads((wdir / "traj.json").read_text())
+            meta = {}
+            if (wdir / "meta.jsonl").exists():
+                for line in (wdir / "meta.jsonl").read_text().splitlines():
+                    m = json.loads(line)
+                    meta[m["episode_id"]] = m
+            for e in info["episodes"]:
+                eps.append(dict(env_id=info["env_info"]["env_id"], h5=str(wdir / "traj.h5"),
+                                episode=e, meta=meta.get(e["episode_id"], {})))
+    return eps
+
+
+def worker(args, jobs, task_index, queue):
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    sys.path.insert(0, str(HERE.parent))
+    import gymnasium as gym
+    import h5py
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+
+    torch.set_num_threads(1)
+    import xlerobot_kitchen  # noqa: F401
+    from xlerobot_kitchen.kitchen_env import QPOS_NAMES
+
+    jm = JointMap(args.joint_map)
+    qidx = {n: i for i, n in enumerate(QPOS_NAMES)}
+    sizes = {cam: (args.wrist_height, args.wrist_width) if "arm" in cam else (args.height, args.width)
+             for cam in jm.cameras}
+    envs = {}
+    out = Path(args.out)
+    for ep_index, ep in jobs:
+        if ep["env_id"] not in envs:
+            envs[ep["env_id"]] = gym.make(
+                ep["env_id"], sim_backend="cpu", obs_mode="rgb", control_mode="pd_joint_pos_dual_arm",
+                reconfiguration_freq=1, render_backend=args.render_device,
+                sensor_configs={cam: dict(width=w, height=h) for cam, (h, w) in sizes.items()})
+        env = envs[ep["env_id"]]
+        u = env.unwrapped
+        e = ep["episode"]
+        with h5py.File(ep["h5"], "r") as f:
+            g = f[f"traj_{e['episode_id']}"]
+            actions = g["actions"][()]
+            states = h5_group_to_dict(g["env_states"])
+        env.reset(**e["reset_kwargs"])
+        T = len(actions)
+        frames = {cam: [] for cam in jm.cameras}
+        st, ac = np.zeros((T, len(jm.names)), np.float32), np.zeros((T, len(jm.names)), np.float32)
+        for t in range(T):
+            u.set_state_dict(index_state(states, t))
+            obs = u.get_obs()
+            qpos = obs["agent"]["qpos"][0].cpu().numpy().astype(np.float64)
+            qvel = obs["agent"]["qvel"][0].cpu().numpy().astype(np.float64)
+            for cam in jm.cameras:
+                frames[cam].append(obs["sensor_data"][cam]["rgb"][0].cpu().numpy())
+            st[t] = jm.state(qpos, qvel, qidx)
+            ac[t] = jm.action(actions[t].astype(np.float64), qpos, qidx)
+        chunk = ep_index // CHUNK
+        stats = {}
+        for cam, key in jm.cameras.items():
+            vk = f"observation.images.{key}"
+            encode_video(frames[cam], out / f"videos/chunk-{chunk:03d}/{vk}/episode_{ep_index:06d}.mp4")
+            stats[vk] = image_stats(frames[cam])
+        task = ep["meta"]["instruction"]
+        ti = task_index[task]
+        n = len(jm.names)
+        cols = {
+            "observation.state": pa.array(list(st), type=pa.list_(pa.float32(), n)),
+            "action": pa.array(list(ac), type=pa.list_(pa.float32(), n)),
+            "timestamp": pa.array(np.arange(T, dtype=np.float32) / FPS),
+            "frame_index": pa.array(np.arange(T, dtype=np.int64)),
+            "episode_index": pa.array(np.full(T, ep_index, dtype=np.int64)),
+            "index": pa.array(np.zeros(T, dtype=np.int64)),  # global index, filled in by main()
+            "task_index": pa.array(np.full(T, ti, dtype=np.int64)),
+        }
+        p = out / f"data/chunk-{chunk:03d}/episode_{ep_index:06d}.parquet"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table(cols), p)
+        stats["observation.state"] = vec_stats(st)
+        stats["action"] = vec_stats(ac)
+        stats["timestamp"] = vec_stats(np.arange(T, dtype=np.float32)[:, None] / FPS)
+        stats["frame_index"] = vec_stats(np.arange(T)[:, None])
+        stats["episode_index"] = vec_stats(np.full((T, 1), ep_index))
+        stats["task_index"] = vec_stats(np.full((T, 1), ti))
+        queue.put(dict(episode_index=ep_index, length=T, task=task, stats=stats,
+                       source=dict(ep["meta"], env_id=ep["env_id"], seed=e["reset_kwargs"].get("seed"))))
+    queue.put(None)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw", nargs="+", required=True, help="collect.py output dirs")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--width", type=int, default=480)
+    ap.add_argument("--height", type=int, default=360)
+    ap.add_argument("--wrist-width", type=int, default=320)
+    ap.add_argument("--wrist-height", type=int, default=240)
+    ap.add_argument("--render-device", default="auto", help="auto | cpu | pci:<bus hex>, e.g. pci:43")
+    ap.add_argument("--joint-map", default=str(HERE / "joint_map.yaml"))
+    ap.add_argument("--max-episodes", type=int, default=None)
+    args = ap.parse_args()
+    out = Path(args.out)
+    if (out / "meta/info.json").exists():
+        raise SystemExit(f"{out} already contains a dataset")
+    if args.render_device == "auto":
+        args.render_device = pick_render_device()
+    print(f"[to_lerobot] render device: {args.render_device}", flush=True)
+
+    eps = list_episodes(args.raw)[: args.max_episodes]
+    eps = [e for e in eps if e["meta"].get("instruction")]
+    tasks = sorted({e["meta"]["instruction"] for e in eps})
+    task_index = {t: i for i, t in enumerate(tasks)}
+    jobs = list(enumerate(eps))
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    n_workers = max(1, min(args.workers, len(jobs)))
+    procs = [ctx.Process(target=worker, args=(args, jobs[i::n_workers], task_index, queue)) for i in range(n_workers)]
+    t0 = time.time()
+    for p in procs:
+        p.start()
+    results, finished = {}, 0
+    import queue as _q
+
+    while finished < n_workers:
+        try:
+            r = queue.get(timeout=60)
+        except _q.Empty:
+            dead = [p for p in procs if not p.is_alive() and p.exitcode not in (0, None)]
+            if dead:
+                raise SystemExit(f"{len(dead)} worker(s) crashed (exit codes {[p.exitcode for p in dead]})")
+            continue
+        if r is None:
+            finished += 1
+            continue
+        results[r["episode_index"]] = r
+        if len(results) % 10 == 0:
+            print(f"[to_lerobot] {len(results)}/{len(jobs)} episodes, {time.time() - t0:.0f}s", flush=True)
+    for p in procs:
+        p.join()
+    assert len(results) == len(jobs), f"only {len(results)}/{len(jobs)} episodes converted"
+
+    # global frame index (needs all episode lengths)
+    import pyarrow.parquet as pq
+    import pyarrow as pa
+
+    offset = 0
+    for i in range(len(jobs)):
+        T = results[i]["length"]
+        p = out / f"data/chunk-{i // CHUNK:03d}/episode_{i:06d}.parquet"
+        tbl = pq.read_table(p)
+        tbl = tbl.set_column(tbl.schema.get_field_index("index"), "index", pa.array(np.arange(offset, offset + T, dtype=np.int64)))
+        pq.write_table(tbl, p)
+        results[i]["stats"]["index"] = vec_stats(np.arange(offset, offset + T)[:, None])
+        offset += T
+
+    jm = JointMap(args.joint_map)
+    n = len(jm.names)
+    vid = lambda h, w: dict(dtype="video", shape=[h, w, 3], names=["height", "width", "channels"],  # noqa: E731
+                            info={"video.height": h, "video.width": w, "video.codec": "av1",
+                                  "video.pix_fmt": "yuv420p", "video.is_depth_map": False,
+                                  "video.fps": FPS, "video.channels": 3, "has_audio": False})
+    features = {
+        "observation.state": dict(dtype="float32", shape=[n], names=jm.names),
+        "action": dict(dtype="float32", shape=[n], names=jm.names),
+    }
+    for cam, key in jm.cameras.items():
+        h, w = (args.wrist_height, args.wrist_width) if "arm" in cam else (args.height, args.width)
+        features[f"observation.images.{key}"] = vid(h, w)
+    for k, dt in (("timestamp", "float32"), ("frame_index", "int64"), ("episode_index", "int64"),
+                  ("index", "int64"), ("task_index", "int64")):
+        features[k] = dict(dtype=dt, shape=[1], names=None)
+    info = dict(
+        codebase_version=CODEBASE_VERSION, robot_type=ROBOT_TYPE, total_episodes=len(jobs), total_frames=offset,
+        total_tasks=len(tasks), total_videos=len(jobs) * len(jm.cameras), total_chunks=(len(jobs) - 1) // CHUNK + 1,
+        chunks_size=CHUNK, fps=FPS, splits={"train": f"0:{len(jobs)}"},
+        data_path="data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
+        video_path="videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
+        features=features,
+    )
+    (out / "meta").mkdir(parents=True, exist_ok=True)
+    (out / "meta/info.json").write_text(json.dumps(info, indent=4))
+    with open(out / "meta/tasks.jsonl", "w") as f:
+        for t, i in task_index.items():
+            f.write(json.dumps(dict(task_index=i, task=t)) + "\n")
+    with open(out / "meta/episodes.jsonl", "w") as f, open(out / "meta/episodes_stats.jsonl", "w") as fs, \
+            open(out / "meta/sim_sources.jsonl", "w") as fsrc:
+        for i in range(len(jobs)):
+            r = results[i]
+            f.write(json.dumps(dict(episode_index=i, tasks=[r["task"]], length=r["length"])) + "\n")
+            fs.write(json.dumps(dict(episode_index=i, stats=r["stats"])) + "\n")
+            fsrc.write(json.dumps(dict(episode_index=i, **r["source"])) + "\n")
+    print(f"[to_lerobot] wrote {len(jobs)} episodes / {offset} frames / {len(tasks)} tasks to {out} "
+          f"in {time.time() - t0:.0f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()

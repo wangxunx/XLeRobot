@@ -1,0 +1,38 @@
+# Sim (ManiSkill xlerobot_front) -> real XLeRobot LeRobot keys.
+#
+# Order = observation.state / action layout of software/src/robots/xlerobot/xlerobot.py.
+# Arms/head are converted to DEGREES; the real robot must record with use_degrees=True
+# for sim and real data to be mixed. Grippers: 0 (closed) .. 100 (open, sim Jaw = 1.7 rad).
+#
+#   value_real = sign * (deg(q_sim) - offset_deg)       (kind: joint)
+#   value_real = 100 * q_sim / jaw_open_rad             (kind: gripper)
+#
+# sign / offset_deg are IDENTITY placeholders until calibrated on the real robot: put the
+# real arm in the URDF zero pose (arm straight forward, horizontal) and record the readings.
+# Arm 1 in the URDF sits at y<0, i.e. it is the RIGHT arm.
+
+jaw_open_rad: 1.7
+keys:
+  - {key: left_arm_shoulder_pan.pos,   sim: Rotation_2,      kind: joint,   sign: 1, offset_deg: 0}
+  - {key: left_arm_shoulder_lift.pos,  sim: Pitch_2,         kind: joint,   sign: 1, offset_deg: 0}
+  - {key: left_arm_elbow_flex.pos,     sim: Elbow_2,         kind: joint,   sign: 1, offset_deg: 0}
+  - {key: left_arm_wrist_flex.pos,     sim: Wrist_Pitch_2,   kind: joint,   sign: 1, offset_deg: 0}
+  - {key: left_arm_wrist_roll.pos,     sim: Wrist_Roll_2,    kind: joint,   sign: 1, offset_deg: 0}
+  - {key: left_arm_gripper.pos,        sim: Jaw_2,           kind: gripper}
+  - {key: right_arm_shoulder_pan.pos,  sim: Rotation,        kind: joint,   sign: 1, offset_deg: 0}
+  - {key: right_arm_shoulder_lift.pos, sim: Pitch,           kind: joint,   sign: 1, offset_deg: 0}
+  - {key: right_arm_elbow_flex.pos,    sim: Elbow,           kind: joint,   sign: 1, offset_deg: 0}
+  - {key: right_arm_wrist_flex.pos,    sim: Wrist_Pitch,     kind: joint,   sign: 1, offset_deg: 0}
+  - {key: right_arm_wrist_roll.pos,    sim: Wrist_Roll,      kind: joint,   sign: 1, offset_deg: 0}
+  - {key: right_arm_gripper.pos,       sim: Jaw,             kind: gripper}
+  - {key: head_motor_1.pos,            sim: head_pan_joint,  kind: joint,   sign: 1, offset_deg: 0}
+  - {key: head_motor_2.pos,            sim: head_tilt_joint, kind: joint,   sign: 1, offset_deg: 0}
+  - {key: x.vel,                       sim: base_forward,    kind: base}   # m/s, robot frame
+  - {key: y.vel,                       sim: base_lateral,    kind: base}   # sim base cannot strafe: always 0
+  - {key: theta.vel,                   sim: base_yaw,        kind: base}   # deg/s (real robot: theta_cmd in deg/s)
+
+# sim camera uid -> LeRobot image key (observation.images.<key>)
+cameras:
+  fetch_head: head
+  fetch_left_arm_camera: left_wrist
+  fetch_right_arm_camera: right_wrist

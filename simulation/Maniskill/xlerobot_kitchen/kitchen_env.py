@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 import sapien
+import torch
 import mani_skill.envs.tasks.mobile_manipulation.robocasa.kitchen as rc_kitchen
 from mani_skill.envs.tasks.mobile_manipulation.robocasa.kitchen import RoboCasaKitchenEnv
 from mani_skill.sensors.camera import CameraConfig
@@ -47,6 +48,10 @@ BASE_JOINTS = ["root_x_axis_joint", "root_y_axis_joint", "root_z_rotation_joint"
 BASE_DRIVE_DAMPING = 1e6
 BASE_DRIVE_FORCE = 1e7
 JAW_RANGE = (0.0, 1.7)  # URDF limits of Jaw / Jaw_2
+# Jaw drive. The stock agent uses stiffness 50 / damping 100, a ~2 s time constant: the jaw
+# is still mostly closed when the gripper reaches the object and shoves it away. The real
+# STS3215 opens/closes in a fraction of a second; keep the 2.8 N*m limit (~ its stall torque).
+JAW_DRIVE = dict(stiffness=50.0, damping=2.0, force_limit=2.8)
 GRIPPER_ACTION_SCALE = 20.0  # stock gripper controller maps action [-1, 1] -> target [-20, 20] rad
 
 
@@ -61,7 +66,7 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
         robot_uids=ROBOT_UID,
         robot_pose_jitter=(0.02, np.deg2rad(3.0)),
         along_counter_range=0.25,
-        head_tilt=0.6,  # rad, positive looks down at the counter
+        head_tilt=0.8,  # rad, positive looks down; 0.8 centres the reachable counter strip
         **kwargs,
     ):
         self.robot_pose_jitter = robot_pose_jitter
@@ -83,7 +88,7 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
     @property
     def _default_human_render_camera_configs(self):
         # third-person view mounted on the robot base: behind-left, looking at the counter
-        pose = sapien_utils.look_at([-0.9, 0.6, 1.6], [0.35, 0.0, 0.9])
+        pose = sapien_utils.look_at([-0.35, 0.75, 1.45], [0.32, 0.0, 0.95])
         return CameraConfig("render_camera", pose, 640, 480, np.deg2rad(60), 0.01, 100,
                             mount=self.agent.base_link)
 
@@ -99,10 +104,10 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
             rc_kitchen.RoboCasaSceneBuilder = orig
 
     def reset(self, seed=None, options=None):
-        """Reset; rebuild the kitchen (new seed) while the robot could not be placed at a counter."""
+        """Reset; rebuild the kitchen (new seed) while the scene is unusable (see ``_scene_ok``)."""
         obs, info = super().reset(seed=seed, options=options)
         for k in range(1, 11):
-            if all(getattr(self.scene_builder, "placement_ok", [True])):
+            if self._scene_ok():
                 break
             base = seed[0] if isinstance(seed, (list, tuple)) else seed
             new_seed = None if base is None else int(base) + 7919 * k
@@ -111,12 +116,58 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
             raise RuntimeError("could not place xlerobot at a counter after 10 kitchen rebuilds")
         return obs, info
 
+    def _scene_ok(self) -> bool:
+        """Robot found its counter. Task envs extend this (object layout found)."""
+        return all(getattr(self.scene_builder, "placement_ok", [True]))
+
+    def robot_clear(self, steps: int = 2, max_impulse: float = 1e-3) -> bool:
+        """True if no robot link (except the cart, which ignores fixtures) touches the scene.
+
+        Runs ``steps`` raw physics steps (drive targets = current qpos after reset), so call it
+        only during episode initialisation. Catches arms overlapping stools, cabinets, ...
+        """
+        art = self.agent.robot._objs[0]
+        links = {l.entity.name for l in art.get_links()}
+        # the controller sets drive targets only after _initialize_episode; until then they are
+        # stale, so pin every joint at its current position while probing
+        q = art.get_qpos().copy()
+        for j, qi in zip(art.get_active_joints(), q):
+            j.set_drive_target(float(qi))
+            j.set_drive_velocity_target(0.0)
+        for _ in range(steps):
+            self.scene.px.step()
+        art.set_qpos(q)
+        art.set_qvel(np.zeros_like(q))
+        for c in self.scene.px.get_contacts():
+            a, b = c.bodies[0].entity.name, c.bodies[1].entity.name
+            if (a in links) == (b in links):
+                continue
+            link = a if a in links else b
+            if link in ("base_link", "top_base_link"):
+                continue
+            if sum(np.linalg.norm(pt.impulse) for pt in c.points) > max_impulse:
+                return False
+        return True
+
+    def grasped_by(self, actor, arm: str, min_force: float = 0.5) -> bool:
+        """Both jaws of ``arm`` ('right'/'left') press on ``actor`` with >= min_force N.
+
+        (The stock Xlerobot.is_grasping uses the jaw link's local y axis as the opening
+        direction, which is the approach axis for this gripper, so its angle test is off.)
+        """
+        a = self.agent
+        links = (a.finger1_link, a.finger2_link) if arm == "right" else (a.finger1_link_2, a.finger2_link_2)
+        f = [torch.linalg.norm(self.scene.get_pairwise_contact_forces(l, actor), dim=-1)[0] for l in links]
+        return bool(f[0] >= min_force and f[1] >= min_force)
+
     def _initialize_episode(self, env_idx, options: dict):
         super()._initialize_episode(env_idx, options)
         for name in BASE_JOINTS:
             self.agent.robot.active_joints_map[name].set_drive_properties(
                 stiffness=0.0, damping=BASE_DRIVE_DAMPING, force_limit=BASE_DRIVE_FORCE
             )
+        for name in ("Jaw", "Jaw_2"):
+            self.agent.robot.active_joints_map[name].set_drive_properties(**JAW_DRIVE)
 
     def hold_action(self, qpos=None) -> np.ndarray:
         """pd_joint_pos_dual_arm action that keeps the robot at ``qpos`` (default: current).

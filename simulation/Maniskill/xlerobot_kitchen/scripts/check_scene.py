@@ -53,7 +53,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--out", default="/tmp/xle_m1")
-    ap.add_argument("--head-tilt", type=float, default=0.6)
+    ap.add_argument("--head-tilt", type=float, default=0.8)
     ap.add_argument("--robot", default="xlerobot_front", choices=["xlerobot_front", "xlerobot"])
     args = ap.parse_args()
     out = Path(args.out)

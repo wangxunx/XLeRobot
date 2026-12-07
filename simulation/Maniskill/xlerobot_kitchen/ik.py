@@ -21,6 +21,13 @@ from .kitchen_env import ARM1, ARM2, QPOS_NAMES
 
 # Tool-centre point in the Fixed_Jaw frame: between the pads, 8 cm along the approach axis.
 TCP_LOCAL = sapien.Pose([-0.012, -0.080, 0.0])
+FIXED_PAD_X = 0.008  # local x of the fixed finger's inner face (measured from collision shapes)
+
+
+def tcp_for_width(width: float, margin: float = 0.004) -> sapien.Pose:
+    """TCP for grasping an object of ``width`` (along the closing axis) centred on the TCP:
+    the fixed pad must sit width/2 + margin away from the object centre."""
+    return sapien.Pose([FIXED_PAD_X - width / 2 - margin, -0.080, 0.0])
 
 ARMS = {
     "right": dict(link="Fixed_Jaw", joints=ARM1, jaw="Jaw", shoulder="Rotation_Pitch"),
@@ -50,9 +57,9 @@ def grasp_rotation(horiz_dir, pitch: float, roll: float = 0.0) -> np.ndarray:
     return np.stack([c, y, z], axis=1)
 
 
-def tool_pose(pos, rot: np.ndarray) -> sapien.Pose:
+def tool_pose(pos, rot: np.ndarray, tcp_local: sapien.Pose = TCP_LOCAL) -> sapien.Pose:
     """Fixed_Jaw world pose that puts the TCP at ``pos`` with orientation ``rot``."""
-    return sapien.Pose(np.asarray(pos, dtype=np.float64), mat2quat(rot)) * TCP_LOCAL.inv()
+    return sapien.Pose(np.asarray(pos, dtype=np.float64), mat2quat(rot)) * tcp_local.inv()
 
 
 def tcp_target(pos, yaw: float) -> sapien.Pose:
@@ -87,8 +94,8 @@ class ArmIK:
         self.pm.compute_forward_kinematics(np.asarray(qpos, dtype=np.float64))
         return self.root_pose() * self.pm.get_link_pose(self.link_idx)
 
-    def tcp(self, qpos) -> np.ndarray:
-        return (self.fk(qpos) * TCP_LOCAL).p
+    def tcp(self, qpos, tcp_local: sapien.Pose = TCP_LOCAL) -> np.ndarray:
+        return (self.fk(qpos) * tcp_local).p
 
     def solve(self, target_world: sapien.Pose, q_init, restarts: int = 4, tol=(0.005, 0.05), rng=None):
         """IK for the Fixed_Jaw link. Returns (full qpos, ok, (pos_err, rot_err))."""
@@ -117,47 +124,51 @@ class ArmIK:
         self.pm.compute_forward_kinematics(np.asarray(qpos, dtype=np.float64))
         return (self.root_pose() * self.pm.get_link_pose(self.shoulder_idx)).p[:2]
 
-    def solve_grasp(self, tcp_pos, q_init, pitches_deg=PITCHES_DEG, roll=0.0, restarts=3, rng=None):
+    def _plane_dir(self, tcp_pos, q_init, tcp_local):
+        d = np.asarray(tcp_pos[:2]) - self.shoulder_xy(q_init)
+        # The TCP sits tcp_local.x off the Fixed_Jaw origin along the closing axis, i.e. out of
+        # the arm plane when the closing axis is horizontal. Rotate the plane direction so the
+        # wrist stays in-plane: with c = rot90(h), d . c = tcp_local.x  =>  sin(th) = -x / |d|.
+        th = np.arcsin(np.clip(-tcp_local.p[0] / max(np.linalg.norm(d), 1e-6), -1, 1))
+        return np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ d
+
+    def solve_grasp(self, tcp_pos, q_init, pitches_deg=PITCHES_DEG, roll=0.0, restarts=3, rng=None,
+                    tcp_local: sapien.Pose = TCP_LOCAL):
         """Steepest feasible in-plane grasp at ``tcp_pos``.
 
         Returns (qpos, pitch_deg, approach_dir) or (None, None, None).
         """
-        d = np.asarray(tcp_pos[:2]) - self.shoulder_xy(q_init)
-        # The TCP sits TCP_LOCAL.x off the Fixed_Jaw origin along the closing axis, i.e. out of
-        # the arm plane when the closing axis is horizontal. Rotate the plane direction so the
-        # wrist stays in-plane: with c = rot90(h), d . c = TCP_LOCAL.x  =>  sin(th) = -x / |d|.
-        th = np.arcsin(np.clip(-TCP_LOCAL.p[0] / max(np.linalg.norm(d), 1e-6), -1, 1))
-        h = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ d
+        h = self._plane_dir(tcp_pos, q_init, tcp_local)
         for pd in pitches_deg:
             rot = grasp_rotation(h, np.deg2rad(pd), roll)
-            q, ok, _ = self.solve(tool_pose(tcp_pos, rot), q_init, restarts=restarts, rng=rng)
+            q, ok, _ = self.solve(tool_pose(tcp_pos, rot, tcp_local), q_init, restarts=restarts, rng=rng)
             if ok:
                 return q, pd, -rot[:, 1]
         return None, None, None
 
-    def plan_grasp(self, tcp_pos, q_init, back=0.06, pitches_deg=PITCHES_DEG, roll=0.0, rng=None):
+    def plan_grasp(self, tcp_pos, q_init, back=0.06, pitches_deg=PITCHES_DEG, roll=0.0, rng=None,
+                   tcp_local: sapien.Pose = TCP_LOCAL):
         """Steepest pitch for which both the grasp and a pre-grasp ``back`` m up the approach
         line are feasible (the steepest grasp alone often sits on a joint limit).
 
         Returns dict(q_pre, q_grasp, pitch, approach) or None.
         """
         for pd in pitches_deg:
-            qg, _, appr = self.solve_grasp(tcp_pos, q_init, pitches_deg=(pd,), roll=roll, rng=rng)
+            qg, _, appr = self.solve_grasp(tcp_pos, q_init, pitches_deg=(pd,), roll=roll, rng=rng, tcp_local=tcp_local)
             if qg is None:
                 continue
-            qp = self.solve_line(tcp_pos, appr, pd, qg, back=back, roll=roll, rng=rng)
+            qp = self.solve_line(tcp_pos, appr, pd, qg, back=back, roll=roll, rng=rng, tcp_local=tcp_local)
             if qp is not None:
                 return dict(q_pre=qp, q_grasp=qg, pitch=pd, approach=appr)
         return None
 
-    def solve_line(self, tcp_pos, approach, pitch_deg, q_init, back: float, roll=0.0, restarts=3, rng=None):
+    def solve_line(self, tcp_pos, approach, pitch_deg, q_init, back: float, roll=0.0, restarts=3, rng=None,
+                   tcp_local: sapien.Pose = TCP_LOCAL):
         """Same orientation as a grasp at ``tcp_pos``, but backed off ``back`` m along the approach."""
-        d = np.asarray(tcp_pos[:2]) - self.shoulder_xy(q_init)
-        th = np.arcsin(np.clip(-TCP_LOCAL.p[0] / max(np.linalg.norm(d), 1e-6), -1, 1))
-        h = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]]) @ d
+        h = self._plane_dir(tcp_pos, q_init, tcp_local)
         rot = grasp_rotation(h, np.deg2rad(pitch_deg), roll)
         pos = np.asarray(tcp_pos, dtype=np.float64) - back * np.asarray(approach)
-        q, ok, _ = self.solve(tool_pose(pos, rot), q_init, restarts=restarts, rng=rng)
+        q, ok, _ = self.solve(tool_pose(pos, rot, tcp_local), q_init, restarts=restarts, rng=rng)
         return q if ok else None
 
     def _err(self, q, target_world):

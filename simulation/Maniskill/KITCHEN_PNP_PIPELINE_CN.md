@@ -265,3 +265,20 @@ python -m mani_skill.trajectory.replay_trajectory --traj-path <h5> --use-env-sta
 4. **仿真到真机的差异**：仿真手臂 PD 刚度为 2e4，真机是 STS3215 舵机。混合真机数据之前，需要对比关节阶跃响应。
 5. **仿真底盘动作空间不同于真机**：仿真底盘只有两维，真机是三轮全向。v1 底盘不动，所以不受影响。
 6. **openpi 的 lerobot 版本固定**：数据写入工具必须和它保持一致（见 §7.2）。
+
+---
+
+## 11. 开发进展记录
+
+### M0 资产（已完成，2026-12-07）
+- **独立环境**：新建 `~/project/xle_kitchen_env/venv`，安装 PyPI 原版 `mani-skill==3.0.1`、`sapien 3.0.3` 和 CPU 版 `torch`。没有复用 PR174 的 venv，因为它的 SAPIEN 是打过 HIP 补丁后重新编译的版本。
+  - 环境搭建脚本：`xlerobot_kitchen/scripts/setup_env.sh`。
+- **XLeRobot 机器人**：原版 mani_skill 3.0.1 已经自带 `xlerobot` agent（资产 id 为 `xlerobot`，存放在 `~/.maniskill/data/robots/xlerobot`），和仓库里 `agents/xlerobot` 的 URDF 完全一致。因此**不需要再把文件复制进 site-packages**。
+- **RoboCasa 资产**：下载包 3.7 GB，解压后 8.2 GB。物体全部来自 objaverse，没有 aigen。各类别实例数：
+  - bread 20、croissant 10、baguette 6；
+  - mug 18、coffee_cup 18、cup 4、milk 8；
+  - apple 22、orange 12、banana 23、lemon 18、lime 4、peach 7、pear 16、kiwi 7；
+  - plate 18、bowl 20、tray 11。
+- **场景验证**：`RoboCasaKitchen-v1` 在 CPU 后端上构建一个场景约 4.3 s，可以正常渲染。
+- **已知问题**：mani_skill 3.0.1 中 `robot_uids="none"` 无法使用，`get_state_dict` 依赖 agent。所以 M0 检查改用 fetch。
+- **渲染设备**：没有 CUDA 时，ManiSkill 会提示 `sapien_cuda` 不可用，自动退回 `cpu` 渲染设备，但渲染功能正常。

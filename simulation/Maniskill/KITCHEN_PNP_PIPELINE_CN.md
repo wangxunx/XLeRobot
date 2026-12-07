@@ -1,0 +1,267 @@
+# XLeRobot 厨房抓取摆放仿真数据流水线方案（ManiSkill + CPU）
+
+> 目标：在 ManiSkill 的厨房场景中，让 XLeRobot 完成「抓取并摆放 面包 / 马克杯 / 水果」类任务，
+> 批量生成带语言指令的示范数据，输出为 openpi 可直接训练 **π0.5** 的 LeRobot 数据集。
+>
+> 约束：AMD Radeon 平台，**物理仿真只用 CPU 后端**（`sim_backend="cpu"`），不依赖 PhysX GPU，也不使用 PR174 的 HIP 移植。
+> 渲染仍走 Vulkan（radv），这条路径在本机 ReplicaCAD 上已验证可用（见 `artifacts/xlerobot_replicacad_cpu_physics*.png`）。
+
+---
+
+## 0. 已核实的现状（2026-12-07）
+
+| 项目 | 现状 | 来源 |
+|---|---|---|
+| ManiSkill 环境 | `mani_skill 3.0.1`、`sapien 3.0.3`、`mplib 0.1.1`、`torch 2.9.1+rocm7.2.1`；**未装** `lerobot`、`robocasa`、`pyarrow` | `/home/xunwang2/project/repro-pr174-20261113/venv` |
+| 本地资产 | 只有 `~/.maniskill/data/scene_datasets/replica_cad_dataset` 和 `robots/xlerobot`；**没有** RoboCasa、YCB | `~/.maniskill/data` |
+| 磁盘 | 根分区剩 **106 GB**（使用率 99%） | `df -h` |
+| 算力 | 128 核 CPU、503 GB 内存、多张 Radeon AI PRO R9700（gfx1201，32 GB） | `nproc` / `rocm-smi` |
+| XLeRobot agent | `uid="xlerobot"`，17 个自由度：底盘是 3 个虚拟关节 `root_x/y/z`，控制器为 `PDBaseForwardVel`（只有前进速度和偏航角速度两维，**不能横移**）；两臂各 5 关节 + `Jaw`；头部 pan/tilt；3 个相机 `fetch_head`（256²）、`fetch_right_arm_camera`、`fetch_left_arm_camera`（128²）；`is_grasping()` 用 `get_pairwise_contact_forces` 实现，**CPU 后端可用** | `agents/xlerobot/xlerobot.py` |
+| 几何（FK 实测） | 两臂基座高 ≈ **0.76 m**，夹爪可达 z ≈ **0.65–1.19 m**，零位时夹爪在基座前方约 0.25 m。**0.9 m 标准台面可达**，但需要停在离台面很近的位置 | URDF 正运动学采样 |
+| RoboCasa（ManiSkill 移植） | `RoboCasaKitchen-v1`，`SUPPORTED_ROBOTS=["fetch","none"]`；机器人相关逻辑写死在 `scene_builder.py` 的 3 处（`ROBOT_FRONT_FACING_SIZE`、碰撞位、`initialize()` 里的位姿设置）；任务通过子类实现 `_get_obj_cfgs()` 钩子来生成物体；**没有奖励和成功判定** | `mani_skill/envs/tasks/mobile_manipulation/robocasa/kitchen.py`、`utils/scene_builder/robocasa/scene_builder.py` |
+| RoboCasa 物体库 | 已注册类别：`bread`、`baguette`、`croissant`、`mug`、`coffee_cup`、`cup`、`milk`、`apple`、`banana`、`orange`、`lemon`、`lime`、`peach`、`pear`、`kiwi`、`mango`、`avocado`、`plate`、`bowl`、`tray` 等；网格从 `~/.maniskill/data/scene_datasets/robocasa_dataset/assets/objects/{objaverse,aigen_objs}` 加载，**不需要**安装上游 `robocasa` 包（`kitchen.py:317` 只有回放 `info` 路径才用到它，我们不走那条路径） | `utils/scene_builder/robocasa/objects/kitchen_objects.py` |
+| 现有录制脚本 | `examples/demo_ctrl_ee_keyboard_record_dataset.py` 自称 `codebase_version 3.0`，实际是“逐帧 PNG + 每个 episode 一个 parquet”，**并不是**标准 LeRobot 格式；声明的图像尺寸 480×640 也和相机实际分辨率不一致；state/action 是 16 维匿名 `joint_i`。**不能直接用于训练**，只可借鉴它的遥操作逻辑 | 同上 |
+| 真机数据格式 | `software/src/robots/xlerobot/xlerobot.py`：state/action 均为 17 维，顺序为 `left_arm_{shoulder_pan,shoulder_lift,elbow_flex,wrist_flex,wrist_roll,gripper}.pos`、`right_arm_*`（同上 6 个）、`head_motor_{1,2}.pos`、`x.vel`、`y.vel`、`theta.vel`；默认 `use_degrees=False`，即关节归一化到 ±100、夹爪 0–100；默认相机配置为空 | 真机 plugin |
+| openpi | `pi05_bench` 中 openpi 固定在 `215abfb`，依赖的 lerobot 固定在 `0cf86487`，属于 **v3 之前的数据格式**；本地 `project/lerobot` 是 0.7.1，`CODEBASE_VERSION="v3.0"`。两者格式**不兼容** | `pi05_bench/Dockerfile.pi05`、`lerobot/src/lerobot/datasets/dataset_metadata.py` |
+
+---
+
+## 1. 总体流水线
+
+```
+ ┌───────── 场景 ─────────┐   ┌──── 物体 ────┐   ┌──────── 任务 ────────┐
+ │ RoboCasa 厨房           │ + │ 面包/杯/水果  │ + │ 3 类 PnP + 成功判定  │
+ │ (XLeRobot 适配子类)     │   │ + 容器 + 干扰物│   │ + 语言模板 + 随机化  │
+ └──────────┬─────────────┘   └──────┬───────┘   └──────────┬───────────┘
+            └───────────────┬────────┴──────────────────────┘
+                            ▼
+   【采集 A：只跑物理】 脚本/运动规划专家 × N 个 CPU 进程
+        → ManiSkill RecordEpisode（h5：env_states + actions，无图像），只保留成功轨迹
+   【采集 B：人工】 VR/键盘遥操作（少量、难例），同样输出 h5
+                            ▼
+   【渲染】 replay_trajectory --use-env-states 重放，按需渲染 3 路相机（可多进程）
+                            ▼
+   【格式】 h5 → LeRobot 数据集（键名和顺序对齐真机，单位为度，mp4 视频，task 存语言指令）
+                            ▼
+   【训练】 openpi：自定义 pi05_xlerobot 配置 → compute_norm_stats → 微调
+```
+
+**关键设计：物理和渲染分两步做。**
+- 先用纯物理的方式采集（obs_mode 设为 `state_dict` 或 `none`），CPU 上很快。
+- 然后只对成功轨迹做相机渲染。相机位姿、分辨率以后要改，只需重放渲染，不用重新采集。
+
+---
+
+## 2. 代码组织（全部放在仓库内，不改 site-packages）
+
+```
+simulation/Maniskill/xlerobot_kitchen/
+├── __init__.py              # 导入即注册：agent 的 urdf 路径指向仓库 assets，并注册 env 和 scene builder
+├── robot_patch.py           # XLeRobot 接入 RoboCasa 的适配（见 §3）
+├── kitchen_env.py           # XLeRobotKitchenEnv(RoboCasaKitchenEnv)：相机、观测、通用成功判定工具
+├── tasks/
+│   ├── base_pnp.py          # 通用 PnP 任务基类：物体采样、目标容器、成功判定、语言模板
+│   ├── pnp_bread.py         # XLeKitchen-PnPBread-v1
+│   ├── pnp_mug.py           # XLeKitchen-PnPMug-v1
+│   └── pnp_fruit.py         # XLeKitchen-PnPFruit-v1
+├── experts/
+│   ├── ik_5dof.py           # 5 自由度单臂 IK（位置 + 腕部俯仰，参考现有 inverse_kinematics 加 mplib）
+│   └── scripted_pnp.py      # 分阶段专家：接近 → 下降 → 闭合 → 抬起 → 移到目标上方 → 下放 → 张开 → 回撤
+├── collect.py               # 多进程采集（CPU 后端），只保留成功的 h5
+├── teleop_collect.py        # 基于 examples/demo_ctrl_action_ee_VR.py / 键盘脚本的人工采集
+├── render.py                # 调用 replay_trajectory 批量渲染
+├── to_lerobot.py            # h5 → LeRobot 数据集（对齐真机键名和单位）
+├── joint_map.yaml           # 仿真关节 → 真机键名、符号、零位偏置、夹爪映射
+└── README_CN.md
+```
+
+**复用的现有代码：**
+- `agents/xlerobot/xlerobot.py`：控制器、`is_grasping`、`tcp_pose`、`tcp_pose_2`。
+- `examples/demo_ctrl_ee_keyboard_record_dataset.py` 里的 `inverse_kinematics(l1,l2)`、`get_mapped_joints()`。
+- ManiSkill 自带：`RecordEpisode`、`mani_skill.trajectory.replay_trajectory`、RoboCasa 的 placement sampler 和 `sample_object()`。
+
+---
+
+## 3. 场景：RoboCasa 厨房 + XLeRobot 适配
+
+1. **下载资产**：`python -m mani_skill.utils.download_asset RoboCasa`。
+   - 下载前先确认压缩包大小。磁盘只剩约 106 GB，需要给后续数据留出空间。
+   - 解压后检查 `assets/objects/objaverse/{bread,mug,apple,…}` 是否存在。如果物体网格不在包里，再单独补下载。
+2. **接入 XLeRobot**（在 `robot_patch.py` 里用子类或注册表扩展实现，不修改已安装的包）：
+   - `XLeRobotKitchenEnv.SUPPORTED_ROBOTS = ["xlerobot"]`。
+   - `ROBOT_FRONT_FACING_SIZE["xlerobot"] ≈ 0.35~0.45`。这个值决定机器人停在台面前多远，需要在 M1 里调到夹爪能覆盖台面前沿约 30 cm。
+   - 继承 `RoboCasaSceneBuilder`，补上 xlerobot 的两个分支：
+     - 碰撞位：照搬 fetch 分支。xlerobot 的 agent 本来就使用 `FETCH_WHEELS/BASE_COLLISION_BIT`。
+     - `initialize()`：设置 `keyframes["rest"].qpos` 和 `robot_poses[env_idx]`。**不补这一步，机器人会停在 `_load_agent` 设置的 z=5 m 处。**
+   - 初始位姿：每个任务通过 `init_robot_base_pos` 指定参考台面，再加 ±3 cm、±5° 的随机扰动。
+   - 手臂初始姿态：在 rest 关键帧基础上抬起到台面上方的“预备姿态”，避免一开局就撞到台面。
+3. **场景多样性**：
+   - 首批限定少量没有岛台的布局（`layout_ids=-2` 的子集）和全部风格。
+   - 跑通之后再放开到全部布局。
+   - 每个 episode 记录 `layout_id` 和 `style_id`，评估时按布局划分训练集和测试集。
+4. **底盘策略（v1）**：
+   - 每个 episode 开始时机器人已经停在台面前，**全程底盘不动**，只做桌面操作。数据中 `x/y/theta.vel` 记为 0。
+   - 走到台面这一步放到 v2（见 §9）。原因是仿真底盘控制器不能横移，和真机三轮全向底盘的动作空间不一致。
+
+---
+
+## 4. 物体
+
+| 角色 | 类别（RoboCasa `obj_groups`） | 说明 |
+|---|---|---|
+| 面包 | `bread`、`croissant`（`baguette` 只在 v2 用） | 法棍太长，5 自由度夹爪抓取成功率低 |
+| 杯子 | `mug`、`coffee_cup`、`cup` | 语言指令区分“咖啡杯”“马克杯” |
+| 水果 | `apple`、`orange`、`lemon`、`lime`、`peach`、`pear`、`kiwi`、`banana` | 香蕉形状细长，单独统计成功率 |
+| 目标容器 | `plate`、`bowl`、`tray` | 面包 → 盘子，水果 → 碗，杯子 → 托盘或指定台面区域 |
+| 干扰物 | 从以上类别和 `milk` 等中随机选 1–3 个 | 迫使模型依赖语言指令 |
+
+**筛选规则**（实现在 `base_pnp.py` 中）：
+- 只保留包围盒最短边不超过夹爪最大开口的实例，SO-101 夹爪大约 6–7 cm，在 M1 实测确认。
+- 只保留质量合理、网格没有破洞的实例。`kitchen_objects.py` 已经通过 `exclude` 排除了一部分问题实例。
+- 物体实例按 9:1 划分训练集和保留集，用于测试模型能否泛化到没见过的实例。
+
+---
+
+## 5. 任务定义
+
+三个环境共享 `base_pnp.py`。每个环境的 `_get_obj_cfgs()` 返回：1 个目标物体、1 个目标容器、1–3 个干扰物，摆放范围都限定在参考台面上机器人可达的区域内。
+
+| 任务 ID | 语言模板（每次随机选一个，并替换物体名） | 成功判定 |
+|---|---|---|
+| `XLeKitchen-PnPBread-v1` | "put the {bread} on the plate" / "place the {bread} onto the plate" | 物体质心在盘子包围盒的 xy 范围内，且 z 高于盘底；没有处于抓取状态；静止 0.5 s |
+| `XLeKitchen-PnPMug-v1` | "put the {coffee mug} on the tray" / "move the mug to the {left/right} of the {target}" | 在托盘上：判定方式同上；放到某侧：相对目标的 xy 偏移落在指定方向的扇区内；杯子保持直立（倾角小于 15°） |
+| `XLeKitchen-PnPFruit-v1` | "put the {apple} in the bowl" / "pick up the {orange} and place it in the bowl" | 物体质心在碗口圆内且低于碗沿；没有处于抓取状态；静止 |
+
+**通用规则：**
+- `evaluate()` 返回 `success`、`is_grasped`、`obj_to_target_dist`，供采集筛选和后续评估使用。
+- 失败条件：物体掉落（z 低于台面）、碰撞力过大、超出步数上限（30 Hz 下约 20 s）。
+- 用哪只手臂：目标物体在机器人左侧就用左臂，在右侧就用右臂，另一只手臂保持预备姿态。v1 只做单臂抓放。
+- 域随机化：
+  - 物体和容器的位姿、实例；
+  - 光照强度和方向；
+  - 头部相机位姿 ±1 cm / ±2°；
+  - 机器人停靠位置（见 §3）；
+  - 关节 PD 增益 ±10%，在 M3 中再开启。
+
+---
+
+## 6. 采集
+
+### A. 脚本专家（主力，用来扩大数据量）
+
+- **控制方式**：`control_mode="pd_joint_pos_dual_arm"`，绝对关节位置。
+  - 动作维度共 16：base 2 + arm1 5 + arm2 5 + gripper 2 + head 2。其中 head 走的是 delta 控制器，专家始终输出 0。
+- **专家逻辑**（`scripted_pnp.py`）：
+  - 读取物体位姿，生成从上往下的抓取，抓取朝向沿物体主轴。
+  - 5 自由度手臂无法控制完整姿态，所以 IK 只求解位置、腕部俯仰角（≈ −90°，竖直向下）和腕部滚转（对齐物体主轴）。
+  - 先尝试解析 IK（扩展现有 `inverse_kinematics`），失败时退回 mplib 数值 IK。mplib 使用现有 `assets/xlerobot/xlerobot.srdf`，`move_group` 设为 `Fixed_Jaw` 或 `Fixed_Jaw_2`。
+  - 在关节空间做插值；每个阶段检查 `is_grasping`，没抓到就重试一次，再失败则丢弃这条轨迹。
+- **轨迹多样性**：给路点加噪声，随机化速度和阶段间停顿，避免数据全是同一种“机器人味”的轨迹。
+- **并行**：`collect.py` 用 `multiprocessing` 启动 N 个进程，每个进程 `num_envs=1`，`sim_backend="cpu"`，`obs_mode="none"`。
+  - 外层套 `RecordEpisode(save_trajectory=True, save_video=False, record_env_state=True)`。
+  - 每个进程有独立的 seed 区间；只把 `success=True` 的轨迹写入 h5。
+  - 起步 N=64；结合内存占用和单个 RoboCasa 场景的加载时间，调到 96–112。
+- **规模目标**：
+  - 先每个任务 200 条，验证训练能否收敛。
+  - 再扩大到每个任务 2–5k 条。
+  - 记录 episodes/hour 指标，决定最终规模。
+
+### B. 人工遥操作（少量、补难例）
+
+- 基于 `examples/demo_ctrl_action_ee_VR.py`（VR）和键盘脚本改写成 `teleop_collect.py`，接入同一套任务环境和 `RecordEpisode`。
+- 人工采集用于覆盖脚本专家做不好的情况：法棍、侧放的杯子、拥挤的台面。
+- 同时用来产生“失败后纠正”的轨迹，提升模型的鲁棒性。
+
+### 渲染
+
+```
+python -m mani_skill.trajectory.replay_trajectory --traj-path <h5> --use-env-states \
+  -o rgb --sim-backend cpu --num-procs <K> --save-traj
+```
+
+- **相机配置**（在 `kitchen_env.py` 中覆盖 agent 默认值）：
+  - 头部 `head`：480×640；
+  - 两个腕部相机 `left_wrist` / `right_wrist`：480×640（或 240×320）。
+- 分辨率和 FOV 尽量贴近真机相机。pi0.5 输入会统一缩放到 224，**视角一致比分辨率更重要**。
+- Vulkan 渲染在 GPU 上进行。按共享机器的规则，用 `/home/xunwang2/project/microduck-quest-demo/tools/gpu_pick.py` 选空闲的卡（注意 HIP 编号和 rocm-smi 编号不一致），并通过环境变量把渲染进程绑定到这张卡。
+
+---
+
+## 7. 数据格式（对齐真机 → LeRobot）
+
+### 7.1 键名、顺序、单位（写在 `joint_map.yaml`）
+
+| 真机键（顺序即索引 0–16） | 仿真来源 | 换算 |
+|---|---|---|
+| `left_arm_shoulder_pan.pos` … `left_arm_wrist_roll.pos` | `Rotation_2, Pitch_2, Elbow_2, Wrist_Pitch_2, Wrist_Roll_2` | 弧度 → 度，再按 `sign · (deg − zero_offset)` 换算 |
+| `left_arm_gripper.pos` | `Jaw_2` | 按关节上下限线性映射到 0–100 |
+| `right_arm_*`（6 个） | `Rotation … Wrist_Roll`、`Jaw`（arm1，位于 y=−0.133，即机器人右侧） | 同上 |
+| `head_motor_1.pos`、`head_motor_2.pos` | `head_pan_joint`、`head_tilt_joint` | 弧度 → 度 |
+| `x.vel`、`y.vel`、`theta.vel` | v1 固定为 0；v2 中分别取底盘前进速度、0、偏航角速度 | m/s、rad/s，按真机实现核对 |
+
+- **state** 取每帧的实际 qpos，**action** 取发给控制器的绝对目标，两者都按上表换算。
+- **单位约定：度**。真机侧以后采集时设 `use_degrees=True`，这样仿真和真机数据可以混合训练。
+- 符号和零位偏置需要在真机上标定：让真机摆到 URDF 零位，读出各关节的读数。这一步在 M4 完成。没有标定时，仿真数据可以单独训练，但不能和真机数据混合。
+
+### 7.2 数据集结构
+
+- **features**：
+  - `observation.state`：float32，形状 [17]，`names` 为上表的键；
+  - `action`：float32，形状 [17]；
+  - `observation.images.head`、`observation.images.left_wrist`、`observation.images.right_wrist`：类型 video，形状 [480, 640, 3]。
+- **fps**：30。仿真控制频率设为 30 Hz（`sim_config` 中 `control_freq=30`），这样每帧刚好对应一步动作。
+- **task**：保存 §5 生成的语言指令。
+- **额外 episode 元数据**：`layout_id`、`style_id`、`obj_category`、`obj_instance`、`target_category`、`arm`、`source`（`scripted` 或 `teleop`）、`seed`。
+- **版本选择**：用 **openpi 所固定的 lerobot 版本**（`0cf86487`，v3 之前的格式）写入，保证 openpi 能直接读取。
+  - `to_lerobot.py` 在单独的 venv 中运行，安装这个固定版本的 lerobot，统一使用 `LeRobotDataset.create()`、`add_frame()`、`save_episode()`，不再手写 parquet。
+  - 如果以后升级 openpi 或改用 LeRobot v3，只需要改这一个脚本。
+
+### 7.3 质检（`to_lerobot.py --check`）
+
+- 帧数和动作数一致，图像不是全黑或全白，state 在关节限位以内。
+- 动作相邻帧的跳变小于阈值。
+- 每个任务抽查 5 条，生成 mp4 拼图人工过目。
+
+---
+
+## 8. 对接 openpi π0.5
+
+1. 在 openpi 中新增 `XLeRobotInputs` / `XLeRobotOutputs`（参考 `LiberoInputs`）：
+   - 3 路相机分别映射到 `base_0_rgb`、`left_wrist_0_rgb`、`right_wrist_0_rgb`；
+   - 17 维 state 和 action 补零到模型维度；
+   - `prompt` 取 `task` 字段。
+2. 新增 `pi05_xlerobot_kitchen` 训练配置：
+   - 基座权重用 `pi05_base`；
+   - action horizon 取 50（30 Hz 下约 1.7 s）；
+   - 关节维度用 delta action 变换，夹爪和底盘维度保持绝对值。
+3. 运行 `compute_norm_stats`，然后开始微调。
+
+**待确认的训练风险：**
+- 本机 openpi 只在另一台机器（gfx1151）上验证过 **推理**；在 R9700 上做 **训练** 还没验证过。
+- 单卡 32 GB 做 π0.5 全参数微调大概率放不下，需要 LoRA 或多卡分片。
+- 这部分单独作为 M5 立项，不阻塞前面的数据流水线。
+
+---
+
+## 9. 里程碑与验收
+
+| 里程碑 | 内容 | 验收标准 |
+|---|---|---|
+| **M0 资产** | 下载 RoboCasa，确认物体网格存在、磁盘占用 | 能列出 bread/mug/apple 等类别的实例数；`RoboCasaKitchen-v1` 在 `robot_uids="none"` 时能用 CPU 加载并渲染一帧 |
+| **M1 场景** | `xlerobot_kitchen` 包、XLeRobot 接入 RoboCasa、停靠距离调参 | 20 个随机布局里，机器人都能正确停在台面前且不发生穿透；手动 IK 测试中，台面前沿 30 cm 以内的点可达率 ≥ 90% |
+| **M2 任务** | 3 个任务环境、成功判定、语言模板 | 把物体直接设置到成功或失败位姿时，`evaluate()` 判断全部正确；随机重置 100 次没有报错 |
+| **M3 专家采集** | 脚本专家 + 多进程采集 + 渲染 | 每个任务专家成功率 ≥ 60%；得到每个任务 200 条成功轨迹；记录吞吐（episodes/hour） |
+| **M4 格式** | `to_lerobot.py` + `joint_map.yaml` + 质检 | 用固定版本的 lerobot 能加载数据集；openpi 的 `compute_norm_stats` 能跑通；抽检视频正常 |
+| **M5 训练验证** | openpi 配置，小规模微调，回到仿真里闭环评估 | 在保留的物体实例和布局上测出成功率基线（只要训练能收敛、成功率明显高于 0 即可） |
+| M6 扩展（可选） | 人工遥操作补难例、底盘导航（v2：给仿真加全向底盘控制器）、PD 增益随机化、扩大数据规模 | — |
+
+---
+
+## 10. 风险与待确认项
+
+1. **RoboCasa 资产体积 vs 106 GB 剩余空间**：M0 先查压缩包大小。必要时把 `MS_ASSET_DIR` 设到其他磁盘。
+2. **RoboCasa 在 CPU 后端的加载耗时**：一个场景有上百个 fixture，可能需要数秒到数十秒。解决办法是每个进程只加载一次场景，之后只重置物体，而不是每个 episode 都重建场景。在 M1 中测量实际耗时。
+3. **5 自由度手臂加小夹爪的抓取成功率**：这决定专家数据的产出效率。M3 不达标时，可以缩小物体尺寸范围，或者增加人工采集的比例。
+4. **仿真到真机的差异**：仿真手臂 PD 刚度为 2e4，真机是 STS3215 舵机。混合真机数据之前，需要对比关节阶跃响应。
+5. **仿真底盘动作空间不同于真机**：仿真底盘只有两维，真机是三轮全向。v1 底盘不动，所以不受影响。
+6. **openpi 的 lerobot 版本固定**：数据写入工具必须和它保持一致（见 §7.2）。

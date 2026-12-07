@@ -120,16 +120,13 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
         """Robot found its counter. Task envs extend this (object layout found)."""
         return all(getattr(self.scene_builder, "placement_ok", [True]))
 
-    def robot_clear(self, steps: int = 2, max_impulse: float = 1e-3) -> bool:
-        """True if no robot link (except the cart, which ignores fixtures) touches the scene.
+    def pinned_physics_steps(self, steps: int):
+        """Raw physics steps with every robot joint pinned at its current position.
 
-        Runs ``steps`` raw physics steps (drive targets = current qpos after reset), so call it
-        only during episode initialisation. Catches arms overlapping stools, cabinets, ...
+        The controller sets drive targets only after _initialize_episode; until then they are
+        stale, so pin the joints explicitly and restore the exact qpos afterwards.
         """
         art = self.agent.robot._objs[0]
-        links = {l.entity.name for l in art.get_links()}
-        # the controller sets drive targets only after _initialize_episode; until then they are
-        # stale, so pin every joint at its current position while probing
         q = art.get_qpos().copy()
         for j, qi in zip(art.get_active_joints(), q):
             j.set_drive_target(float(qi))
@@ -138,6 +135,16 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
             self.scene.px.step()
         art.set_qpos(q)
         art.set_qvel(np.zeros_like(q))
+
+    def robot_clear(self, steps: int = 2, max_impulse: float = 1e-3) -> bool:
+        """True if no robot link (except the cart, which ignores fixtures) touches the scene.
+
+        Runs ``steps`` raw physics steps (drive targets = current qpos after reset), so call it
+        only during episode initialisation. Catches arms overlapping stools, cabinets, ...
+        """
+        art = self.agent.robot._objs[0]
+        links = {l.entity.name for l in art.get_links()}
+        self.pinned_physics_steps(steps)
         for c in self.scene.px.get_contacts():
             a, b = c.bodies[0].entity.name, c.bodies[1].entity.name
             if (a in links) == (b in links):

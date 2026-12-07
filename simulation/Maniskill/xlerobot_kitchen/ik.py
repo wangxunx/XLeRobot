@@ -24,10 +24,19 @@ TCP_LOCAL = sapien.Pose([-0.012, -0.080, 0.0])
 FIXED_PAD_X = 0.008  # local x of the fixed finger's inner face (measured from collision shapes)
 
 
+PALM_CLEAR_Y = -0.05  # with the jaw fully open (1.7 rad) the moving jaw is out of the way beyond this depth
+FINGER_TIP_Y = -0.106
+
+
 def tcp_for_width(width: float, margin: float = 0.004) -> sapien.Pose:
-    """TCP for grasping an object of ``width`` (along the closing axis) centred on the TCP:
-    the fixed pad must sit width/2 + margin away from the object centre."""
-    return sapien.Pose([FIXED_PAD_X - width / 2 - margin, -0.080, 0.0])
+    """TCP for grasping an object of ``width`` (along the closing axis) centred on the TCP.
+
+    x: the fixed pad must sit width/2 + margin away from the object centre.
+    y: the object must sit deep enough along the approach axis that its near side clears the
+       (retracted) moving jaw, but not beyond the finger tips.
+    """
+    depth = float(np.clip(-PALM_CLEAR_Y + width / 2 + margin, 0.075, 0.095))
+    return sapien.Pose([FIXED_PAD_X - width / 2 - margin, -depth, 0.0])
 
 ARMS = {
     "right": dict(link="Fixed_Jaw", joints=ARM1, jaw="Jaw", shoulder="Rotation_Pitch"),

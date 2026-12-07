@@ -63,6 +63,11 @@ def mjcf_size(obj: MJCFObject) -> np.ndarray:
     return np.array([2 * hr[0], 2 * hr[1], obj.top_offset[2] - obj.bottom_offset[2]])
 
 
+# PhysX has no rolling resistance; some angular damping stands in for it
+OBJ_ANGULAR_DAMPING = 3.0
+OBJ_LINEAR_DAMPING = 0.2
+
+
 def set_density(actor, density: float, built_with: float = 100.0):
     """Rescale mass/inertia: RoboCasa MJCF geoms carry density=100 and the loader ignores
     MJCFObject(density=...)."""
@@ -72,8 +77,8 @@ def set_density(actor, density: float, built_with: float = 100.0):
     body.set_inertia(np.asarray(body.inertia) * f)
     # round fruit would otherwise keep rolling on the counter after spawning (real fruit is
     # irregular and stops); damping only matters while the object moves freely
-    body.set_angular_damping(3.0)
-    body.set_linear_damping(0.5)
+    body.set_angular_damping(OBJ_ANGULAR_DAMPING)
+    body.set_linear_damping(OBJ_LINEAR_DAMPING)
 
 
 @dataclass
@@ -174,10 +179,34 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
         for shift in self.ROBOT_SHIFTS:
             if shift and not self._shift_robot(p0, yaw0, shift):
                 continue
-            if self._place_objects() and self.robot_clear():
+            if self._place_objects() and self._settle_objects() and self.robot_clear():
                 self.objects_ok = True
                 break
         self.instruction = self._make_instruction() if self.objects_ok else ""
+
+    SETTLE_STEPS = 60  # physics steps (sim 120 Hz) to let spawned objects find a resting pose
+    SETTLE_MAX_SHIFT = 0.02
+
+    def _settle_objects(self) -> bool:
+        """Let objects rotate into a stable resting pose (RoboCasa meshes are spawned in their
+        default orientation, round fruit then rolls away). Heavy temporary damping keeps them
+        from travelling; layouts where pick/target still move > SETTLE_MAX_SHIFT are rejected."""
+        bodies = {k: o.actor._objs[0].find_component_by_type(physx.PhysxRigidDynamicComponent)
+                  for k, o in self.task_objs.items()}
+        p0 = {k: o.actor.pose.p[0].cpu().numpy().copy() for k, o in self.task_objs.items()}
+        for b in bodies.values():
+            b.set_linear_damping(20.0)
+            b.set_angular_damping(20.0)
+        self.pinned_physics_steps(self.SETTLE_STEPS)
+        for b in bodies.values():
+            b.set_linear_damping(OBJ_LINEAR_DAMPING)
+            b.set_angular_damping(OBJ_ANGULAR_DAMPING)
+            b.set_linear_velocity(np.zeros(3))
+            b.set_angular_velocity(np.zeros(3))
+        for k in ("pick", "target"):
+            if np.linalg.norm(self.task_objs[k].actor.pose.p[0].cpu().numpy()[:2] - p0[k][:2]) > self.SETTLE_MAX_SHIFT:
+                return False
+        return True
 
     def _shift_robot(self, p0, yaw, shift) -> bool:
         """Move the robot ``shift`` m along the counter (its left axis) and re-align to the edge."""

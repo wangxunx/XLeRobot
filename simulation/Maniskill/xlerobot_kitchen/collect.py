@@ -53,13 +53,14 @@ def _write_group(g, d):
             g.create_dataset(k, data=v, compression="gzip", compression_opts=4)
 
 
-def save_episode(path: Path, env_id: str, seed: int, actions, states):
+def save_episode(path: Path, env_id: str, seed: int, actions, states, arm: str):
     import h5py
     import numpy as np
 
     tmp = path.with_name(f".{path.name}.tmp")
     with h5py.File(tmp, "w") as f:
-        f.attrs.update(env_id=env_id, seed=seed, control_mode=CONTROL_MODE, steps=len(actions))
+        # replay must reset with the same seed AND forced arm to rebuild the same scene
+        f.attrs.update(env_id=env_id, seed=seed, arm=arm, control_mode=CONTROL_MODE, steps=len(actions))
         f.create_dataset("actions", data=np.asarray(actions, dtype=np.float32))
         _write_group(f.create_group("env_states"), _stack(states))
     os.replace(tmp, path)
@@ -120,14 +121,17 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
     while saved < quota and attempts < args.attempts_per_worker:
         attempts += 1
         try:
-            rec.reset(seed=seed)
+            # alternate the arm by seed: exactly balanced left/right attempts; the forced arm
+            # survives kitchen rebuilds inside reset (options are passed along)
+            arm = ("left", "right")[(seed // n_workers) % 2]
+            rec.reset(seed=seed, options=dict(arm=arm))
             ok, steps, why = ScriptedPnP(rec, np.random.RandomState(seed), cfg).run(max_steps=args.max_steps)
         except Exception as e:  # keep the worker alive; a bad scene must not kill the run
             ok, steps, why = False, 0, f"error: {type(e).__name__}"
         reasons["ok" if ok else why.split(" (")[0]] += 1
         if ok:
-            save_episode(out / f"ep_{seed:07d}.h5", args.task, seed, rec.actions, rec.states)
-            meta = dict(seed=int(seed), task=args.task, steps=int(steps), **u.episode_metadata())
+            save_episode(out / f"ep_{seed:07d}.h5", args.task, seed, rec.actions, rec.states, arm)
+            meta = dict(seed=int(seed), task=args.task, steps=int(steps), forced_arm=arm, **u.episode_metadata())
             with open(out / "meta.jsonl", "a") as f:
                 f.write(json.dumps(meta) + "\n")
             saved += 1

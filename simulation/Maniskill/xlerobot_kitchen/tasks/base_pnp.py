@@ -223,6 +223,10 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
     def _initialize_episode(self, env_idx, options: dict):
         super()._initialize_episode(env_idx, options)
         p0, yaw0 = self._robot_frame()
+        # Draw the arm once per episode. Re-drawing it on every layout retry biased the data
+        # towards the arm whose side was easier to lay out (993 right vs 507 left episodes).
+        forced = (options or {}).get("arm")
+        self.arm = forced if forced in ("left", "right") else self._episode_rng.choice(["right", "left"])
         self.objects_ok = False
         for shift in self.ROBOT_SHIFTS:
             if shift and not self._shift_robot(p0, yaw0, shift):
@@ -365,7 +369,6 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
         q0 = self.start_qpos().astype(np.float64)
         for _ in range(8):
             self._park_all()  # clear objects left by an abandoned attempt / previous episode
-            self.arm = rng.choice(["right", "left"])
             placed = []
             pick, target = self.task_objs["pick"], self.task_objs["target"]
             # target first (largest)

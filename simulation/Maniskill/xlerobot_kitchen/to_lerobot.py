@@ -195,7 +195,8 @@ def worker(args, jobs, task_index, queue):
         with h5py.File(ep["h5"], "r") as f:
             actions = f["actions"][()]
             states = h5_group_to_dict(f["env_states"])
-        env.reset(seed=ep["seed"])
+        forced = ep["meta"].get("forced_arm")
+        env.reset(seed=ep["seed"], options=dict(arm=forced) if forced else None)
         T = len(actions)
         frames = {cam: [] for cam in jm.cameras}
         st, ac = np.zeros((T, len(jm.names)), np.float32), np.zeros((T, len(jm.names)), np.float32)

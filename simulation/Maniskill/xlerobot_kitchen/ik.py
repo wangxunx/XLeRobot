@@ -196,3 +196,14 @@ def tcp_for_object(category: str, width: float, margin: float = 0.004, depth: fl
                    auto_for: tuple = DEPTH_AUTO_CATEGORIES) -> sapien.Pose:
     """TCP used for grasping a given object (shared by the env's reachability checks and the expert)."""
     return tcp_for_width(width, margin, None if category in auto_for else depth)
+
+
+def grasp_height_for(category: str, height: float) -> float:
+    """TCP height above the support surface for grasping an object of ``height``.
+
+    Grasp-only sweeps (60 seeds): cups lift 63 % at min(0.6 h, 4.5 cm) and 85 % at
+    min(0.8 h, 8.5 cm) - a high grasp keeps tall cups from tipping out of the rotary jaw.
+    """
+    if category in DEPTH_AUTO_CATEGORIES:
+        return min(0.8 * height, 0.085)
+    return min(0.6 * height, 0.045)

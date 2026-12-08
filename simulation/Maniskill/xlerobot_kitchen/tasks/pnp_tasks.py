@@ -51,6 +51,8 @@ class PnPFruitEnv(_InContainer):
     PICK_GROUPS = FRUITS
     TARGET_GROUPS = ("bowl",)
     INNER = 0.7
+    # round fruit wider than ~6.5 cm (oranges) mostly slipped out of the rotary jaw (20 % success)
+    PICK_MAX_WIDTH = 0.065
     TEMPLATES = (
         "put the {obj} in the {target}",
         "place the {obj} into the {target}",

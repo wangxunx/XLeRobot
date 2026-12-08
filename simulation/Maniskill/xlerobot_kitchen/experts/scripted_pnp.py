@@ -44,7 +44,7 @@ class ExpertConfig:
     tcp_depth: float | None = 0.082
     tcp_depth_auto_for: tuple = ("mug", "coffee_cup", "cup", "milk")
     tcp_margin: float = 0.004  # gap between the object and the fixed pad before closing
-    grasp_h_frac: float = 0.6  # grasp height as a fraction of the object height ...
+    grasp_h_frac: float | None = None  # None: env rule (ik.grasp_height_for); else fraction of the height ...
     grasp_h_max: float = 0.045  # ... capped (m above the counter)
     stop_after_lift: bool = False  # evaluation of grasping only
     upright_categories: tuple = ("mug", "coffee_cup", "cup", "milk")  # release pitch chosen to put them down upright
@@ -119,7 +119,9 @@ class ScriptedPnP:
 
         self.tcp_local = tcp_for_object(pick.category, pick.width, cfg.tcp_margin, cfg.tcp_depth,
                                         cfg.tcp_depth_auto_for)  # object between the pads
-        g = np.array([pp[0], pp[1], top + min(cfg.grasp_h_frac * pick.height, cfg.grasp_h_max)]) + noise()
+        gh = (u.grasp_height(pick, top) - top if cfg.grasp_h_frac is None
+              else min(cfg.grasp_h_frac * pick.height, cfg.grasp_h_max))  # override for sweeps
+        g = np.array([pp[0], pp[1], top + gh]) + noise()
         grasp = ik.plan_grasp(g, q0, back=cfg.pre_back, tcp_local=self.tcp_local)
         if grasp is None:
             self.reason = "grasp unreachable"

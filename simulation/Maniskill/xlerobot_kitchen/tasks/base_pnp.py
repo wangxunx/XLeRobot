@@ -27,7 +27,7 @@ from mani_skill.utils.scene_builder.robocasa.utils.mjcf_utils import string_to_a
 from mani_skill.utils.structs.pose import Pose
 
 from ..geometry import actor_local_aabb, raycast, yaw_of, yaw_quat
-from ..ik import ArmIK, tcp_for_object
+from ..ik import ArmIK, grasp_height_for, tcp_for_object
 from ..kitchen_env import XLeRobotKitchenEnv
 
 PRETTY = {
@@ -342,7 +342,7 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
             o.actor.set_pose(Pose.create_from_pq(p=torch.tensor([[0.0, 0.0, PARK_Z - i]])))
 
     def grasp_height(self, obj: TaskObject, top) -> float:
-        return top + min(0.6 * obj.height, 0.045)
+        return top + grasp_height_for(obj.category, obj.height)
 
     def _pick_yaw_fn(self, obj: TaskObject, arm):
         """Align the object's narrow horizontal axis with the jaw closing axis."""

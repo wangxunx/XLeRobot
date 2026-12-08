@@ -123,7 +123,7 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
         try:
             # alternate the arm by seed: exactly balanced left/right attempts; the forced arm
             # survives kitchen rebuilds inside reset (options are passed along)
-            arm = ("left", "right")[(seed // n_workers) % 2]
+            arm = args.arm if args.arm in ("left", "right") else ("left", "right")[(seed // n_workers) % 2]
             rec.reset(seed=seed, options=dict(arm=arm))
             ok, steps, why = ScriptedPnP(rec, np.random.RandomState(seed), cfg).run(max_steps=args.max_steps)
         except Exception as e:  # keep the worker alive; a bad scene must not kill the run
@@ -152,6 +152,8 @@ def main():
     ap.add_argument("--max-attempts-factor", type=int, default=5, help="stop after episodes * factor attempts")
     ap.add_argument("--attempts-per-worker", type=int, default=8, help="worker processes are recycled after this")
     ap.add_argument("--render-backend", default="none", help="no rendering needed while collecting (saves ~1.5 GB/worker)")
+    ap.add_argument("--arm", default="alternate", choices=["alternate", "left", "right"],
+                    help="alternate by seed (balanced attempts) or force one arm, e.g. to top up the weaker one")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

@@ -394,3 +394,20 @@ python -m mani_skill.trajectory.replay_trajectory --traj-path <h5> --use-env-sta
 5. **返回 ready 时夹爪同时闭合**：闭合中的动指会扫走已经放好的物体。改为全程保持张开，到位后再闭合。
 
 **剩余失败（v8）**：抓不起来约 11%；搬运中掉落或松开后被碰走约 13%；规划不可达或场景生成失败约 8%。只保留成功轨迹，所以这些失败只影响吞吐。
+
+### 首批数据集 xle_kitchen_pnp_v1（2026-12-08）
+- **位置**：`~/project/xle_kitchen_data/lerobot/xle_kitchen_pnp_v1`，LeRobot v2.1 格式，共 5.7 GB。原始轨迹在 `~/project/xle_kitchen_data/raw`，共 321 MB。
+- **规模**：1500 条 episode，三个任务各 500 条，共 572,255 帧（30 fps，约 5.3 小时），62 种指令。
+  - episode 长度 210–599 帧，平均 382 帧；
+  - 拿取物体模型 146 个；参考台面 14 种。
+- **物体分布**：面包 272、可颂 228；苹果 102、桃 85、橙子 79、猕猴桃 74、青柠 63、柠檬 49、梨 46、香蕉 2；咖啡杯 254、杯子 222、马克杯 24。
+  - 马克杯大多比宽度上限还宽，所以占比很少。
+- **手臂分布**：左臂 507、右臂 993，存在偏差，后续采集需要按手臂平衡。
+- **校验**：用 openpi 固定的 lerobot 加载通过（`scripts/validate_lerobot.py --n 50`）。
+- **采集吞吐**：40 个 worker，每条 episode 成功后才写盘，约 4300–7300 条/小时。
+  - 采集中实际成功率：面包 68%、水果 56%、杯子 51%。
+- **转换**：24 个 worker 共用一块 GPU 渲染，1500 条用时 34 分钟。
+- **运行方式**：长任务用 `systemd-run --user` 启动，脚本见 `~/project/xle_kitchen_data/run_collect.sh` 和 `run_convert.sh`。
+  - 用 nohup、setsid、tmux 启动的任务都会在会话结束时被终止；
+  - 64 个常驻 worker 曾因 OOM 被杀；
+  - 现在 worker 定期换新进程，服务内存上限 150 GB。

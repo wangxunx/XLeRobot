@@ -1,17 +1,20 @@
 """Parallel demonstration collection with the scripted expert (CPU sim backend, no rendering).
 
-Each worker process runs one env (num_envs=1, sim_backend="cpu", obs_mode="none") wrapped in
-ManiSkill's RecordEpisode. Only successful episodes are flushed to disk:
+Each worker process runs one env (num_envs=1, sim_backend="cpu", obs_mode="none"). Every
+successful episode is written to its own file, atomically (tmp + rename), so killing the run
+never corrupts data that is already on disk, and the run can simply be restarted:
 
-  <out>/w000/traj.h5, traj.json   actions + env states per episode (ManiSkill format)
-  <out>/w000/meta.jsonl           one line per saved episode: seed, instruction, arm, objects...
-  <out>/summary.json              attempts / successes / failure reasons / throughput
+  <out>/w000/ep_0100005.h5   actions [T, 16] + env_states (nested, [T+1, ...]); attrs: env_id,
+                             seed, control_mode, steps
+  <out>/w000/meta.jsonl      one line per saved episode: seed, instruction, arm, objects...
+  <out>/summary.json         attempts / successes / failure reasons / throughput (this run)
 
-Images are rendered later by replaying the env states (see to_lerobot.py), so camera
-settings can change without re-collecting. The kitchen is rebuilt on every reset
-(reconfiguration_freq=1), which makes every episode reproducible from its seed alone.
+Restarting with the same --out collects only the missing episodes and continues with seeds
+above the largest one already used. The kitchen is rebuilt on every reset
+(reconfiguration_freq=1), so every episode is reproducible from its seed; images are rendered
+later by replaying the env states (to_lerobot.py).
 
-  python collect.py --task XLeKitchen-PnPFruit-v1 --episodes 200 --workers 32 --out /path/raw/fruit
+  python collect.py --task XLeKitchen-PnPFruit-v1 --episodes 500 --workers 64 --out /data/raw/fruit
 """
 
 from __future__ import annotations
@@ -25,8 +28,73 @@ import time
 from collections import Counter
 from pathlib import Path
 
+CONTROL_MODE = "pd_joint_pos_dual_arm"
 
-def worker(args, wid: int, quota: int, queue):
+
+def _to_np(d):
+    import numpy as np
+
+    return {k: (_to_np(v) if isinstance(v, dict) else np.asarray(v.cpu() if hasattr(v, "cpu") else v)[0]) for k, v in d.items()}
+
+
+def _stack(states):
+    import numpy as np
+
+    first = states[0]
+    return {k: (_stack([s[k] for s in states]) if isinstance(first[k], dict) else np.stack([s[k] for s in states]))
+            for k in first}
+
+
+def _write_group(g, d):
+    for k, v in d.items():
+        if isinstance(v, dict):
+            _write_group(g.create_group(k), v)
+        else:
+            g.create_dataset(k, data=v, compression="gzip", compression_opts=4)
+
+
+def save_episode(path: Path, env_id: str, seed: int, actions, states):
+    import h5py
+    import numpy as np
+
+    tmp = path.with_name(f".{path.name}.tmp")
+    with h5py.File(tmp, "w") as f:
+        f.attrs.update(env_id=env_id, seed=seed, control_mode=CONTROL_MODE, steps=len(actions))
+        f.create_dataset("actions", data=np.asarray(actions, dtype=np.float32))
+        _write_group(f.create_group("env_states"), _stack(states))
+    os.replace(tmp, path)
+
+
+class EpisodeRecorder:
+    """Thin wrapper that records actions and env states of the current episode."""
+
+    def __init__(self, env):
+        self.env, self.u = env, env.unwrapped
+        self.actions, self.states = [], []
+
+    def reset(self, **kw):
+        out = self.env.reset(**kw)
+        self.actions, self.states = [], [_to_np(self.u.get_state_dict())]
+        return out
+
+    def step(self, action):
+        out = self.env.step(action)
+        self.actions.append(action)
+        self.states.append(_to_np(self.u.get_state_dict()))
+        return out
+
+    @property
+    def unwrapped(self):
+        return self.u
+
+
+def existing_episodes(out: Path):
+    """(count, max seed) of episodes already saved under ``out``."""
+    seeds = [int(p.stem.split("_")[1]) for p in out.glob("w*/ep_*.h5")]
+    return len(seeds), (max(seeds) if seeds else -1)
+
+
+def worker(args, wid: int, quota: int, seed_start: int, queue):
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -36,41 +104,34 @@ def worker(args, wid: int, quota: int, queue):
 
     torch.set_num_threads(1)
     import xlerobot_kitchen  # noqa: F401
-    from mani_skill.utils.wrappers import RecordEpisode
     from xlerobot_kitchen.experts import ExpertConfig, ScriptedPnP
 
     out = Path(args.out) / f"w{wid:03d}"
     out.mkdir(parents=True, exist_ok=True)
-    env = gym.make(args.task, sim_backend="cpu", obs_mode="none", control_mode="pd_joint_pos_dual_arm",
+    env = gym.make(args.task, sim_backend="cpu", obs_mode="none", control_mode=CONTROL_MODE,
                    max_episode_steps=args.max_steps, reconfiguration_freq=1, num_envs=1)
-    env = RecordEpisode(env, output_dir=str(out), trajectory_name="traj", save_trajectory=True,
-                        save_video=False, save_on_reset=False, record_reward=False, record_env_state=True,
-                        source_type="motionplanning", source_desc="xlerobot_kitchen scripted expert")
+    rec = EpisodeRecorder(env)
     u = env.unwrapped
     cfg = ExpertConfig()
     saved, attempts, reasons = 0, 0, Counter()
-    seed = args.seed_start + wid
+    seed = seed_start + wid
     t0 = time.time()
-    with open(out / "meta.jsonl", "a") as meta_f:
-        while saved < quota and attempts < quota * args.max_attempts_factor:
-            attempts += 1
-            try:
-                env.reset(seed=seed)
-                ok, steps, why = ScriptedPnP(env, np.random.RandomState(seed), cfg).run(max_steps=args.max_steps)
-            except Exception as e:  # keep the worker alive; a bad scene must not kill the run
-                ok, steps, why = False, 0, f"error: {type(e).__name__}: {e}"
-            reasons["ok" if ok else why.split(" (")[0]] += 1
-            if ok:
-                env.flush_trajectory()
-                meta = dict(episode_id=int(env._episode_id), seed=int(seed), task=args.task, steps=int(steps),
-                            **u.episode_metadata())
-                meta_f.write(json.dumps(meta) + "\n")
-                meta_f.flush()
-                saved += 1
-            else:
-                env.flush_trajectory(save=False)
-            seed += args.workers
-            queue.put(("progress", wid, ok))
+    while saved < quota and attempts < quota * args.max_attempts_factor:
+        attempts += 1
+        try:
+            rec.reset(seed=seed)
+            ok, steps, why = ScriptedPnP(rec, np.random.RandomState(seed), cfg).run(max_steps=args.max_steps)
+        except Exception as e:  # keep the worker alive; a bad scene must not kill the run
+            ok, steps, why = False, 0, f"error: {type(e).__name__}"
+        reasons["ok" if ok else why.split(" (")[0]] += 1
+        if ok:
+            save_episode(out / f"ep_{seed:07d}.h5", args.task, seed, rec.actions, rec.states)
+            meta = dict(seed=int(seed), task=args.task, steps=int(steps), **u.episode_metadata())
+            with open(out / "meta.jsonl", "a") as f:
+                f.write(json.dumps(meta) + "\n")
+            saved += 1
+        seed += args.workers
+        queue.put(("progress", wid, ok))
     env.close()
     queue.put(("done", wid, dict(saved=saved, attempts=attempts, reasons=dict(reasons), secs=time.time() - t0)))
 
@@ -78,19 +139,27 @@ def worker(args, wid: int, quota: int, queue):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
-    ap.add_argument("--episodes", type=int, default=100, help="successful episodes to collect")
+    ap.add_argument("--episodes", type=int, default=100, help="total successful episodes wanted in --out")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed-start", type=int, default=0)
     ap.add_argument("--max-steps", type=int, default=600)
     ap.add_argument("--max-attempts-factor", type=int, default=5)
     args = ap.parse_args()
-    Path(args.out).mkdir(parents=True, exist_ok=True)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    have, max_seed = existing_episodes(out)
+    todo = args.episodes - have
+    if todo <= 0:
+        print(f"[collect] {out} already has {have} episodes")
+        return
+    seed_start = max(args.seed_start, max_seed + 1)
+    print(f"[collect] {have} episodes present, collecting {todo} more from seed {seed_start}", flush=True)
 
-    quotas = [args.episodes // args.workers + (1 if i < args.episodes % args.workers else 0) for i in range(args.workers)]
+    quotas = [todo // args.workers + (1 if i < todo % args.workers else 0) for i in range(args.workers)]
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    procs = [ctx.Process(target=worker, args=(args, i, q, queue), daemon=False) for i, q in enumerate(quotas) if q > 0]
+    procs = [ctx.Process(target=worker, args=(args, i, q, seed_start, queue)) for i, q in enumerate(quotas) if q > 0]
     t0 = time.time()
     for p in procs:
         p.start()
@@ -102,7 +171,7 @@ def main():
             n_ok += bool(payload)
             if n_all % max(1, args.workers) == 0:
                 el = time.time() - t0
-                print(f"[collect] {n_ok}/{args.episodes} saved, {n_all} attempts, "
+                print(f"[collect] {have + n_ok}/{args.episodes} saved, {n_all} attempts this run, "
                       f"success {n_ok / n_all:.0%}, {3600 * n_ok / el:.0f} eps/h", flush=True)
         else:
             results[wid] = payload
@@ -113,11 +182,11 @@ def main():
     for r in results.values():
         reasons.update(r["reasons"])
     secs = time.time() - t0
-    summary = dict(task=args.task, saved=sum(r["saved"] for r in results.values()),
+    n_saved = sum(r["saved"] for r in results.values())
+    summary = dict(task=args.task, saved_this_run=n_saved, total=have + n_saved,
                    attempts=sum(r["attempts"] for r in results.values()), reasons=dict(reasons),
-                   workers=args.workers, wall_secs=secs,
-                   eps_per_hour=3600 * sum(r["saved"] for r in results.values()) / secs)
-    (Path(args.out) / "summary.json").write_text(json.dumps(summary, indent=1))
+                   workers=args.workers, wall_secs=secs, eps_per_hour=3600 * n_saved / secs)
+    (out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
 
 

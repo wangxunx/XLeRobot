@@ -148,20 +148,20 @@ def encode_video(frames: list[np.ndarray], path: Path, fps: int = FPS):
 
 # ------------------------------------------------------------------ episodes
 def list_episodes(raw_dirs):
+    """Episodes written by collect.py: <raw>/w*/ep_<seed>.h5 + meta.jsonl (keyed by seed)."""
     eps = []
     for raw in raw_dirs:
         for wdir in sorted(Path(raw).glob("w*")):
-            if not (wdir / "traj.json").exists():
-                continue
-            info = json.loads((wdir / "traj.json").read_text())
             meta = {}
             if (wdir / "meta.jsonl").exists():
                 for line in (wdir / "meta.jsonl").read_text().splitlines():
-                    m = json.loads(line)
-                    meta[m["episode_id"]] = m
-            for e in info["episodes"]:
-                eps.append(dict(env_id=info["env_info"]["env_id"], h5=str(wdir / "traj.h5"),
-                                episode=e, meta=meta.get(e["episode_id"], {})))
+                    if line.strip():
+                        m = json.loads(line)
+                        meta[int(m["seed"])] = m
+            for h5 in sorted(wdir.glob("ep_*.h5")):
+                seed = int(h5.stem.split("_")[1])
+                m = meta.get(seed, {})
+                eps.append(dict(env_id=m.get("task"), h5=str(h5), seed=seed, meta=m))
     return eps
 
 
@@ -192,12 +192,10 @@ def worker(args, jobs, task_index, queue):
                 sensor_configs={cam: dict(width=w, height=h) for cam, (h, w) in sizes.items()})
         env = envs[ep["env_id"]]
         u = env.unwrapped
-        e = ep["episode"]
         with h5py.File(ep["h5"], "r") as f:
-            g = f[f"traj_{e['episode_id']}"]
-            actions = g["actions"][()]
-            states = h5_group_to_dict(g["env_states"])
-        env.reset(**e["reset_kwargs"])
+            actions = f["actions"][()]
+            states = h5_group_to_dict(f["env_states"])
+        env.reset(seed=ep["seed"])
         T = len(actions)
         frames = {cam: [] for cam in jm.cameras}
         st, ac = np.zeros((T, len(jm.names)), np.float32), np.zeros((T, len(jm.names)), np.float32)
@@ -238,7 +236,7 @@ def worker(args, jobs, task_index, queue):
         stats["episode_index"] = vec_stats(np.full((T, 1), ep_index))
         stats["task_index"] = vec_stats(np.full((T, 1), ti))
         queue.put(dict(episode_index=ep_index, length=T, task=task, stats=stats,
-                       source=dict(ep["meta"], env_id=ep["env_id"], seed=e["reset_kwargs"].get("seed"))))
+                       source=dict(ep["meta"], env_id=ep["env_id"], seed=ep["seed"])))
     queue.put(None)
 
 
@@ -263,7 +261,7 @@ def main():
     print(f"[to_lerobot] render device: {args.render_device}", flush=True)
 
     eps = list_episodes(args.raw)[: args.max_episodes]
-    eps = [e for e in eps if e["meta"].get("instruction")]
+    eps = [e for e in eps if e["meta"].get("instruction") and e["env_id"]]
     tasks = sorted({e["meta"]["instruction"] for e in eps})
     task_index = {t: i for i, t in enumerate(tasks)}
     jobs = list(enumerate(eps))

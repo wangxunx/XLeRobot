@@ -252,6 +252,7 @@ def main():
     ap.add_argument("--render-device", default="auto", help="auto | cpu | pci:<bus hex>, e.g. pci:43")
     ap.add_argument("--joint-map", default=str(HERE / "joint_map.yaml"))
     ap.add_argument("--max-episodes", type=int, default=None)
+    ap.add_argument("--episodes-per-worker", type=int, default=8, help="worker processes are recycled after this")
     args = ap.parse_args()
     out = Path(args.out)
     if (out / "meta/info.json").exists():
@@ -265,17 +266,29 @@ def main():
     tasks = sorted({e["meta"]["instruction"] for e in eps})
     task_index = {t: i for i, t in enumerate(tasks)}
     jobs = list(enumerate(eps))
+    # Each kitchen rebuild leaks memory (~0.2 GB per reset), so every worker process converts at
+    # most --episodes-per-worker episodes and is then replaced by a fresh one.
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    n_workers = max(1, min(args.workers, len(jobs)))
-    procs = [ctx.Process(target=worker, args=(args, jobs[i::n_workers], task_index, queue)) for i in range(n_workers)]
+    E = max(1, args.episodes_per_worker)
+    chunks = [jobs[i:i + E] for i in range(0, len(jobs), E)]
+    n_workers = max(1, min(args.workers, len(chunks)))
     t0 = time.time()
-    for p in procs:
+    procs, launched = [], 0
+
+    def launch():
+        nonlocal launched
+        p = ctx.Process(target=worker, args=(args, chunks[launched], task_index, queue))
         p.start()
+        procs.append(p)
+        launched += 1
+
+    for _ in range(n_workers):
+        launch()
     results, finished = {}, 0
     import queue as _q
 
-    while finished < n_workers:
+    while finished < len(chunks):
         try:
             r = queue.get(timeout=60)
         except _q.Empty:
@@ -285,9 +298,11 @@ def main():
             continue
         if r is None:
             finished += 1
+            if launched < len(chunks):
+                launch()
             continue
         results[r["episode_index"]] = r
-        if len(results) % 10 == 0:
+        if len(results) % 50 == 0:
             print(f"[to_lerobot] {len(results)}/{len(jobs)} episodes, {time.time() - t0:.0f}s", flush=True)
     for p in procs:
         p.join()

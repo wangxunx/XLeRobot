@@ -94,7 +94,7 @@ def existing_episodes(out: Path):
     return len(seeds), (max(seeds) if seeds else -1)
 
 
-def worker(args, wid: int, quota: int, seed_start: int, queue):
+def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -109,14 +109,15 @@ def worker(args, wid: int, quota: int, seed_start: int, queue):
     out = Path(args.out) / f"w{wid:03d}"
     out.mkdir(parents=True, exist_ok=True)
     env = gym.make(args.task, sim_backend="cpu", obs_mode="none", control_mode=CONTROL_MODE,
-                   max_episode_steps=args.max_steps, reconfiguration_freq=1, num_envs=1)
+                   max_episode_steps=args.max_steps, reconfiguration_freq=1, num_envs=1,
+                   render_backend=args.render_backend)
     rec = EpisodeRecorder(env)
     u = env.unwrapped
     cfg = ExpertConfig()
     saved, attempts, reasons = 0, 0, Counter()
     seed = seed_start + wid
     t0 = time.time()
-    while saved < quota and attempts < quota * args.max_attempts_factor:
+    while saved < quota and attempts < args.attempts_per_worker:
         attempts += 1
         try:
             rec.reset(seed=seed)
@@ -130,7 +131,7 @@ def worker(args, wid: int, quota: int, seed_start: int, queue):
             with open(out / "meta.jsonl", "a") as f:
                 f.write(json.dumps(meta) + "\n")
             saved += 1
-        seed += args.workers
+        seed += n_workers
         queue.put(("progress", wid, ok))
     env.close()
     queue.put(("done", wid, dict(saved=saved, attempts=attempts, reasons=dict(reasons), secs=time.time() - t0)))
@@ -144,7 +145,9 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed-start", type=int, default=0)
     ap.add_argument("--max-steps", type=int, default=600)
-    ap.add_argument("--max-attempts-factor", type=int, default=5)
+    ap.add_argument("--max-attempts-factor", type=int, default=5, help="stop after episodes * factor attempts")
+    ap.add_argument("--attempts-per-worker", type=int, default=8, help="worker processes are recycled after this")
+    ap.add_argument("--render-backend", default="none", help="no rendering needed while collecting (saves ~1.5 GB/worker)")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -153,39 +156,46 @@ def main():
     if todo <= 0:
         print(f"[collect] {out} already has {have} episodes")
         return
-    seed_start = max(args.seed_start, max_seed + 1)
-    print(f"[collect] {have} episodes present, collecting {todo} more from seed {seed_start}", flush=True)
+    next_seed = max(args.seed_start, max_seed + 1)
+    print(f"[collect] {have} episodes present, collecting {todo} more from seed {next_seed}", flush=True)
 
-    quotas = [todo // args.workers + (1 if i < todo % args.workers else 0) for i in range(args.workers)]
+    # Rounds of short-lived workers: each process makes at most --attempts-per-worker attempts,
+    # because every kitchen rebuild leaks memory (~0.2 GB per reset on top of ~2.4 GB) and 64
+    # long-lived workers were OOM-killed at 173 GB.
     ctx = mp.get_context("spawn")
-    queue = ctx.Queue()
-    procs = [ctx.Process(target=worker, args=(args, i, q, seed_start, queue)) for i, q in enumerate(quotas) if q > 0]
     t0 = time.time()
-    for p in procs:
-        p.start()
-    done, results, n_ok, n_all = 0, {}, 0, 0
-    while done < len(procs):
-        kind, wid, payload = queue.get()
-        if kind == "progress":
-            n_all += 1
-            n_ok += bool(payload)
-            if n_all % max(1, args.workers) == 0:
-                el = time.time() - t0
-                print(f"[collect] {have + n_ok}/{args.episodes} saved, {n_all} attempts this run, "
-                      f"success {n_ok / n_all:.0%}, {3600 * n_ok / el:.0f} eps/h", flush=True)
-        else:
-            results[wid] = payload
-            done += 1
-    for p in procs:
-        p.join()
-    reasons = Counter()
-    for r in results.values():
-        reasons.update(r["reasons"])
+    reasons, n_ok, n_all = Counter(), 0, 0
+    while True:
+        have, _ = existing_episodes(out)
+        todo = args.episodes - have
+        if todo <= 0 or n_all >= args.episodes * args.max_attempts_factor:
+            break
+        n_workers = min(args.workers, todo)
+        quotas = [todo // n_workers + (1 if i < todo % n_workers else 0) for i in range(n_workers)]
+        queue = ctx.Queue()
+        procs = [ctx.Process(target=worker, args=(args, i, q, next_seed, n_workers, queue)) for i, q in enumerate(quotas)]
+        next_seed += n_workers * args.attempts_per_worker
+        for p in procs:
+            p.start()
+        done = 0
+        while done < len(procs):
+            kind, wid, payload = queue.get()
+            if kind == "progress":
+                n_all += 1
+                n_ok += bool(payload)
+            else:
+                reasons.update(payload["reasons"])
+                done += 1
+        for p in procs:
+            p.join()
+        el = time.time() - t0
+        print(f"[collect] {existing_episodes(out)[0]}/{args.episodes} saved, "
+              f"{n_all} attempts this run, success {n_ok / max(n_all, 1):.0%}, {3600 * n_ok / el:.0f} eps/h", flush=True)
     secs = time.time() - t0
-    n_saved = sum(r["saved"] for r in results.values())
-    summary = dict(task=args.task, saved_this_run=n_saved, total=have + n_saved,
-                   attempts=sum(r["attempts"] for r in results.values()), reasons=dict(reasons),
-                   workers=args.workers, wall_secs=secs, eps_per_hour=3600 * n_saved / secs)
+    total, _ = existing_episodes(out)
+    summary = dict(task=args.task, saved_this_run=n_ok, total=total, attempts=n_all, reasons=dict(reasons),
+                   workers=args.workers, attempts_per_worker=args.attempts_per_worker, wall_secs=secs,
+                   eps_per_hour=3600 * n_ok / secs)
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
 

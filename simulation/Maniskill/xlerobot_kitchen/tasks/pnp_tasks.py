@@ -80,7 +80,7 @@ class PnPMugEnv(XLeKitchenPnPEnv):
             wxy = self.to_world(spot)
             if self._footprint_ok(pick, wxy, 0.0, top):
                 self.side = int(side)
-                return [wxy[0], wxy[1], self.grasp_height(pick, top) + 0.01]
+                return [wxy[0], wxy[1], self.grasp_height(pick, top) + 0.003]  # set down, nearly touching
         return None
 
     def _extra_slots(self) -> dict:

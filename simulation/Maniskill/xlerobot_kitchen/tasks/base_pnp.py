@@ -27,7 +27,7 @@ from mani_skill.utils.scene_builder.robocasa.utils.mjcf_utils import string_to_a
 from mani_skill.utils.structs.pose import Pose
 
 from ..geometry import actor_local_aabb, raycast, yaw_of, yaw_quat
-from ..ik import ArmIK, tcp_for_width
+from ..ik import ArmIK, tcp_for_object
 from ..kitchen_env import XLeRobotKitchenEnv
 
 PRETTY = {
@@ -40,14 +40,14 @@ FRUITS = ("apple", "orange", "lemon", "lime", "peach", "pear", "kiwi", "banana")
 CUPS = ("mug", "coffee_cup", "cup")
 BREADS = ("bread", "croissant")
 
-# kg/m^3. RoboCasa builds every object at density 100 (a croissant weighs ~20 g, a plate
-# ~30 g), which makes grasps unrealistic. Rough real-world values (collision meshes are
-# solid, so cups/bowls use lower values than their material).
-DENSITY = {
-    "bread": 250, "croissant": 250, "baguette": 250,
-    "apple": 850, "orange": 900, "banana": 950, "lemon": 900, "lime": 900, "peach": 950, "pear": 1000, "kiwi": 1050,
-    "mug": 800, "coffee_cup": 600, "cup": 500, "milk": 1000,
-    "plate": 1500, "bowl": 1000,
+# Typical real masses (kg). RoboCasa builds every object at density 100 over its collision
+# hulls, giving e.g. a 14 g bread roll or a 30 g plate: light bodies squeezed with ~35 N by
+# the gripper get squirted out by the contact solver, and the weights are unrealistic anyway.
+MASS = {
+    "bread": 0.08, "croissant": 0.05, "baguette": 0.15,
+    "apple": 0.15, "orange": 0.15, "banana": 0.12, "lemon": 0.10, "lime": 0.07, "peach": 0.15, "pear": 0.17,
+    "kiwi": 0.08, "mug": 0.30, "coffee_cup": 0.15, "cup": 0.10, "milk": 0.25,
+    "plate": 0.40, "bowl": 0.30,
 }
 
 STRIP_X = (0.22, 0.41)  # object centres, robot frame (counter edge is at x~0.21)
@@ -68,12 +68,50 @@ OBJ_ANGULAR_DAMPING = 3.0
 OBJ_LINEAR_DAMPING = 0.2
 
 
-def set_density(actor, density: float, built_with: float = 100.0):
-    """Rescale mass/inertia: RoboCasa MJCF geoms carry density=100 and the loader ignores
-    MJCFObject(density=...)."""
+def proxy_container_collision(obj: MJCFObject, kind: str, n: int = 16, wall: float = 0.006):
+    """Replace a plate/bowl's collision (dozens of thin convex hulls from the mesh) by a few
+    primitives: a floor disc plus ``n`` sloped wall/rim boards. Objects resting in RoboCasa
+    bowls occasionally slipped between hulls and were launched by the contact solver.
+    Dimensions come from the MJCF sites (scaled); the visual mesh is unchanged."""
+    from transforms3d.euler import euler2quat
+
+    bottom, top = np.asarray(obj.bottom_offset, float), np.asarray(obj.top_offset, float)
+    site = obj.loader.xml.find(f".//site[@name='{obj.naming_prefix}horizontal_radius_site']")
+    R = float(np.min(np.abs(string_to_array(site.get("pos"))[:2] * obj._scale[:2])))
+    H = float(top[2] - bottom[2])
+    cx, cy, z0 = bottom[0], bottom[1], bottom[2]
+    if kind == "plate":
+        r_f, t_f = 0.72 * R, min(0.006, 0.4 * H)
+    else:  # bowl
+        r_f, t_f = 0.45 * R, min(0.012, 0.25 * H)
+    mat = sapien.physx.PhysxMaterial(0.9, 0.9, 0.0)
+    b = obj.actor_builder
+    b.collision_records = []
+    # floor: cylinder with its axis (x in SAPIEN) turned to z
+    b.add_cylinder_collision(sapien.Pose([cx, cy, z0 + t_f / 2], euler2quat(0, np.pi / 2, 0)),
+                             radius=r_f, half_length=t_f / 2, material=mat)
+    dr, dz = R - r_f, H - t_f
+    L = float(np.hypot(dr, dz))
+    alpha = float(np.arctan2(dr, dz))  # wall tilt from vertical (outwards)
+    width = 2 * R * np.sin(np.pi / n) * 1.1
+    for i in range(n):
+        phi = 2 * np.pi * i / n
+        u = np.array([np.cos(phi), np.sin(phi), 0.0])
+        tdir = np.array([-np.sin(phi), np.cos(phi), 0.0])
+        sdir = np.sin(alpha) * u + np.cos(alpha) * np.array([0, 0, 1.0])  # up the slope
+        ndir = np.cross(tdir, sdir)  # outward normal of the board
+        Rm = np.stack([ndir, tdir, sdir], axis=1)
+        from transforms3d.quaternions import mat2quat
+
+        c = np.array([cx, cy, z0]) + 0.5 * (r_f + R) * u + np.array([0, 0, t_f + dz / 2]) + ndir * wall / 2
+        b.add_box_collision(sapien.Pose(c, mat2quat(Rm)), half_size=(wall / 2, width / 2, L / 2), material=mat)
+
+
+def set_mass(actor, mass: float):
+    """Set the mass (inertia scaled accordingly); the MJCF loader ignores density arguments."""
     body = actor._objs[0].find_component_by_type(physx.PhysxRigidDynamicComponent)
-    f = density / built_with
-    body.set_mass(body.mass * f)
+    f = mass / body.mass
+    body.set_mass(mass)
     body.set_inertia(np.asarray(body.inertia) * f)
     # round fruit would otherwise keep rolling on the counter after spawning (real fruit is
     # irregular and stops); damping only matters while the object moves freely
@@ -100,7 +138,7 @@ class TaskObject:
 
     @property
     def tcp_local(self):
-        return tcp_for_width(self.width)
+        return tcp_for_object(self.category, self.width)
 
     @property
     def radius(self):  # horizontal bounding radius about the actor origin
@@ -113,16 +151,24 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
     DISTRACTOR_GROUPS: tuple = FRUITS + CUPS + BREADS
     # Size limits (m). RoboCasa's own max_size resampling loops forever when no instance fits
     # (e.g. every plate is scaled to ~0.24 m), so oversized instances are shrunk here instead.
-    PICK_MAX_WIDTH = 0.085  # narrow horizontal side; URDF jaw opens ~0.10 m at the TCP
+    # narrow horizontal side. The SO-101 jaw is rotary: the faces form a V opening towards the
+    # tips that widens with the opening angle and squeezes wide objects out of the grasp.
+    PICK_MAX_WIDTH = 0.075
     PICK_MAX_HEIGHT = 0.13
-    PICK_MAX_SHRINK = 0.25
+    PICK_MAX_SHRINK = 0.30
     TARGET_MAX_DIAM = 0.20  # wide horizontal side (side-plate size), strip is ~0.24 m deep
     TARGET_MAX_HEIGHT = 0.10
     TARGET_MAX_SHRINK = 0.40
     TEMPLATES: tuple = ()
 
-    def __init__(self, *args, num_distractors=(1, 2), **kwargs):
+    def __init__(self, *args, num_distractors=(1, 2), kinematic_target=False, pick_angular_damping=None,
+                 proxy_containers=True, **kwargs):
+        self.proxy_containers = proxy_containers
         self.num_distractors = num_distractors
+        # Container contact stability: RoboCasa containers are many thin convex hulls; a dynamic
+        # object resting/spinning in a dynamic bowl occasionally gets launched by the solver.
+        self.kinematic_target = kinematic_target
+        self.pick_angular_damping = pick_angular_damping
         self.task_objs: dict[str, TaskObject] = {}
         self.objects_ok = True
         self.arm = "right"
@@ -161,9 +207,11 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
                 scale = np.broadcast_to(np.asarray(kwargs.get("scale", 1.0), dtype=float), (3,)) * f
                 kwargs = dict(kwargs, scale=tuple(float(v) for v in scale))
                 obj = MJCFObject(self.scene, name=role, **kwargs)
+            if not pick and info["cat"] in ("plate", "bowl") and self.proxy_containers:
+                proxy_container_collision(obj, info["cat"])
             obj.pos = np.array([0.0, 0.0, PARK_Z - len(self.task_objs)])
             actor = obj.build(scene_idxs=[0]).actor
-            set_density(actor, DENSITY.get(info["cat"], 500))
+            set_mass(actor, MASS.get(info["cat"], 0.1))
             lo, hi = actor_local_aabb(actor)
             model = info["mjcf_path"].split("/objects/")[-1].rsplit("/", 1)[0]
             return TaskObject(role, info["cat"], model, actor, lo, hi)
@@ -203,9 +251,13 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
             b.set_angular_damping(OBJ_ANGULAR_DAMPING)
             b.set_linear_velocity(np.zeros(3))
             b.set_angular_velocity(np.zeros(3))
+        if self.pick_angular_damping is not None:
+            bodies["pick"].set_angular_damping(self.pick_angular_damping)
         for k in ("pick", "target"):
             if np.linalg.norm(self.task_objs[k].actor.pose.p[0].cpu().numpy()[:2] - p0[k][:2]) > self.SETTLE_MAX_SHIFT:
                 return False
+        if self.kinematic_target:
+            bodies["target"].set_kinematic(True)
         return True
 
     def _shift_robot(self, p0, yaw, shift) -> bool:
@@ -284,6 +336,9 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
 
     def _park_all(self):
         for i, o in enumerate(self.task_objs.values()):
+            body = o.actor._objs[0].find_component_by_type(physx.PhysxRigidDynamicComponent)
+            if body.kinematic:
+                body.set_kinematic(False)
             o.actor.set_pose(Pose.create_from_pq(p=torch.tensor([[0.0, 0.0, PARK_Z - i]])))
 
     def grasp_height(self, obj: TaskObject, top) -> float:
@@ -328,7 +383,15 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
             if pk is None:
                 continue
             gp = [*pk[0], self.grasp_height(pick, top)]
-            if self.ik[self.arm].plan_grasp(gp, q0, tcp_local=pick.tcp_local) is None:
+            g_plan = self.ik[self.arm].plan_grasp(gp, q0, tcp_local=pick.tcp_local)
+            if g_plan is None:
+                continue
+            # the object turns with the gripper: release at (nearly) the grasp pitch, otherwise
+            # e.g. a cup is put down tilted and falls over
+            p = g_plan["pitch"]
+            qpl, _, _ = self.ik[self.arm].solve_grasp(self.place_point, q0, pitches_deg=(p, p - 10, p + 10),
+                                                       tcp_local=pick.tcp_local)
+            if qpl is None:
                 continue
             self._set_pose(pick, *pk, top)
             if self._on_target():  # e.g. mug already beside the plate: not a valid start

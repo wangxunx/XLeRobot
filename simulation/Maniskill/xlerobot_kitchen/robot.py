@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 from pathlib import Path
 
 from mani_skill import ASSET_DIR
@@ -41,13 +40,25 @@ def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path = GEN_DIR) -> str:
         assert n == 1, f"joint {joint} not found in stock xlerobot.urdf"
     out_dir.mkdir(parents=True, exist_ok=True)
     urdf = out_dir / "xlerobot_front.urdf"
-    if not urdf.exists() or urdf.read_text() != src:
-        urdf.write_text(src)
-    shutil.copyfile(STOCK_DIR / "xlerobot.srdf", out_dir / "xlerobot_front.srdf")
+    # many worker processes import this concurrently: write atomically and only on change,
+    # otherwise a process can parse a half-written file
+    _atomic_write(urdf, src)
+    _atomic_write(out_dir / "xlerobot_front.srdf", (STOCK_DIR / "xlerobot.srdf").read_text())
     meshes = out_dir / "meshes"
     if not meshes.exists():
-        os.symlink(STOCK_DIR / "meshes", meshes)
+        try:
+            os.symlink(STOCK_DIR / "meshes", meshes)
+        except FileExistsError:
+            pass
     return str(urdf)
+
+
+def _atomic_write(path: Path, text: str):
+    if path.exists() and path.read_text() == text:
+        return
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
 
 
 @register_agent(asset_download_ids=["xlerobot"])

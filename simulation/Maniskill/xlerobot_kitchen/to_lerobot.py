@@ -84,22 +84,21 @@ class JointMap:
 
 
 # ------------------------------------------------------------------ helpers
-def pick_render_device() -> str:
-    """Idle AMD GPU by PCI bus (VRAM < 5 %, use < 10 %); the machine is shared."""
+def pick_render_devices(k: int = 1) -> list[str]:
+    """Up to ``k`` idle AMD GPUs by PCI bus (VRAM < 5 %, use < 10 %); the machine is shared."""
     try:
         out = subprocess.run(["rocm-smi", "--showbus", "--showuse", "--showmemuse"],
                              capture_output=True, text=True, timeout=30).stdout
     except Exception:
-        return "cpu"
+        return ["cpu"]
     import re
 
     bus = dict(re.findall(r"GPU\[(\d+)\]\s*:\s*PCI Bus:\s*([0-9A-Fa-f:.]+)", out))
     use = dict(re.findall(r"GPU\[(\d+)\]\s*:\s*GPU use \(%\):\s*(\d+)", out))
     vram = dict(re.findall(r"GPU\[(\d+)\]\s*:\s*GPU Memory Allocated \(VRAM%\):\s*(\d+)", out))
-    for g in sorted(bus, key=int):
-        if int(use.get(g, 100)) < 10 and int(vram.get(g, 100)) < 5:
-            return f"pci:{bus[g].split(':')[1].lower()}"  # SAPIEN short form: pci:<bus hex>
-    return "cpu"
+    idle = [f"pci:{bus[g].split(':')[1].lower()}" for g in sorted(bus, key=int)  # SAPIEN short form
+            if int(use.get(g, 100)) < 10 and int(vram.get(g, 100)) < 5]
+    return idle[:k] or ["cpu"]
 
 
 def h5_group_to_dict(g):
@@ -165,7 +164,7 @@ def list_episodes(raw_dirs):
     return eps
 
 
-def worker(args, jobs, task_index, queue):
+def worker(args, jobs, task_index, queue, render_device):
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     sys.path.insert(0, str(HERE.parent))
     import gymnasium as gym
@@ -188,7 +187,7 @@ def worker(args, jobs, task_index, queue):
         if ep["env_id"] not in envs:
             envs[ep["env_id"]] = gym.make(
                 ep["env_id"], sim_backend="cpu", obs_mode="rgb", control_mode="pd_joint_pos_dual_arm",
-                reconfiguration_freq=1, render_backend=args.render_device,
+                reconfiguration_freq=1, render_backend=render_device,
                 sensor_configs={cam: dict(width=w, height=h) for cam, (h, w) in sizes.items()})
         env = envs[ep["env_id"]]
         u = env.unwrapped
@@ -236,8 +235,15 @@ def worker(args, jobs, task_index, queue):
         stats["frame_index"] = vec_stats(np.arange(T)[:, None])
         stats["episode_index"] = vec_stats(np.full((T, 1), ep_index))
         stats["task_index"] = vec_stats(np.full((T, 1), ti))
-        queue.put(dict(episode_index=ep_index, length=T, task=task, stats=stats,
-                       source=dict(ep["meta"], env_id=ep["env_id"], seed=ep["seed"])))
+        res = dict(episode_index=ep_index, length=T, task=task, stats=stats,
+                   source=dict(ep["meta"], env_id=ep["env_id"], seed=ep["seed"]))
+        # per-episode result on disk (atomic) so an interrupted conversion can resume
+        prog = out / ".progress" / f"ep_{ep_index:06d}.json"
+        prog.parent.mkdir(parents=True, exist_ok=True)
+        tmp = prog.with_name(f".{prog.name}.tmp")
+        tmp.write_text(json.dumps(res))
+        os.replace(tmp, prog)
+        queue.put(res)
     queue.put(None)
 
 
@@ -250,7 +256,8 @@ def main():
     ap.add_argument("--height", type=int, default=360)
     ap.add_argument("--wrist-width", type=int, default=320)
     ap.add_argument("--wrist-height", type=int, default=240)
-    ap.add_argument("--render-device", default="auto", help="auto | cpu | pci:<bus hex>, e.g. pci:43")
+    ap.add_argument("--render-device", default="auto", help="auto | cpu | comma list of pci:<bus hex>, e.g. pci:43,pci:63")
+    ap.add_argument("--render-gpus", type=int, default=2, help="with auto: number of idle GPUs to spread rendering over")
     ap.add_argument("--joint-map", default=str(HERE / "joint_map.yaml"))
     ap.add_argument("--max-episodes", type=int, default=None)
     ap.add_argument("--episodes-per-worker", type=int, default=8, help="worker processes are recycled after this")
@@ -258,9 +265,8 @@ def main():
     out = Path(args.out)
     if (out / "meta/info.json").exists():
         raise SystemExit(f"{out} already contains a dataset")
-    if args.render_device == "auto":
-        args.render_device = pick_render_device()
-    print(f"[to_lerobot] render device: {args.render_device}", flush=True)
+    devices = pick_render_devices(args.render_gpus) if args.render_device == "auto" else args.render_device.split(",")
+    print(f"[to_lerobot] render devices: {devices}", flush=True)
 
     eps = list_episodes(args.raw)[: args.max_episodes]
     eps = [e for e in eps if e["meta"].get("instruction") and e["env_id"]]
@@ -271,22 +277,29 @@ def main():
     # most --episodes-per-worker episodes and is then replaced by a fresh one.
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
+    results = {}
+    for f in (out / ".progress").glob("ep_*.json"):  # resume an interrupted conversion
+        r = json.loads(f.read_text())
+        results[r["episode_index"]] = r
+    todo = [j for j in jobs if j[0] not in results]
+    if results:
+        print(f"[to_lerobot] resuming: {len(results)} episodes already converted, {len(todo)} to go", flush=True)
     E = max(1, args.episodes_per_worker)
-    chunks = [jobs[i:i + E] for i in range(0, len(jobs), E)]
+    chunks = [todo[i:i + E] for i in range(0, len(todo), E)]
     n_workers = max(1, min(args.workers, len(chunks)))
     t0 = time.time()
     procs, launched = [], 0
 
     def launch():
         nonlocal launched
-        p = ctx.Process(target=worker, args=(args, chunks[launched], task_index, queue))
+        p = ctx.Process(target=worker, args=(args, chunks[launched], task_index, queue, devices[launched % len(devices)]))
         p.start()
         procs.append(p)
         launched += 1
 
-    for _ in range(n_workers):
+    for _ in range(min(n_workers, len(chunks))):
         launch()
-    results, finished = {}, 0
+    finished = 0
     import queue as _q
 
     while finished < len(chunks):
@@ -299,6 +312,14 @@ def main():
             continue
         if r is None:
             finished += 1
+            # reap finished workers: every Process keeps pipe/sentinel fds open until closed
+            # (the first v2 run died with "Too many open files" after ~480 workers)
+            for p in [p for p in procs if not p.is_alive()]:
+                p.join()
+                if p.exitcode not in (0, None):
+                    raise SystemExit(f"worker crashed (exit code {p.exitcode})")
+                p.close()
+                procs.remove(p)
             if launched < len(chunks):
                 launch()
             continue
@@ -308,6 +329,7 @@ def main():
     for p in procs:
         p.join()
     assert len(results) == len(jobs), f"only {len(results)}/{len(jobs)} episodes converted"
+    results = {int(k): v for k, v in results.items()}
 
     # global frame index (needs all episode lengths)
     import pyarrow.parquet as pq
@@ -359,6 +381,9 @@ def main():
             f.write(json.dumps(dict(episode_index=i, tasks=[r["task"]], length=r["length"])) + "\n")
             fs.write(json.dumps(dict(episode_index=i, stats=r["stats"])) + "\n")
             fsrc.write(json.dumps(dict(episode_index=i, **r["source"])) + "\n")
+    import shutil
+
+    shutil.rmtree(out / ".progress", ignore_errors=True)
     print(f"[to_lerobot] wrote {len(jobs)} episodes / {offset} frames / {len(tasks)} tasks to {out} "
           f"in {time.time() - t0:.0f}s", flush=True)
 

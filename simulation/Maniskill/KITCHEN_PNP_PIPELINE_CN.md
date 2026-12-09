@@ -411,3 +411,21 @@ python -m mani_skill.trajectory.replay_trajectory --traj-path <h5> --use-env-sta
   - 用 nohup、setsid、tmux 启动的任务都会在会话结束时被终止；
   - 64 个常驻 worker 曾因 OOM 被杀；
   - 现在 worker 定期换新进程，服务内存上限 150 GB。
+
+### 扩大规模：数据集 xle_kitchen_pnp_v2（2026-12-09）
+- **左右臂均衡**（`9fb2140`、`ddf4671`）：
+  - v1 偏向右臂（993:507），原因是每次摆放重试都会重新抽手臂，摆放更容易的一侧胜出。
+  - 现在每个 episode 只抽一次手臂，或者通过 `reset(options={"arm": ...})` 指定（重建厨房时保持不变）。
+  - 采集器按种子交替指定手臂，再用 `--arm left` 补采成功率略低的左臂，最终两臂严格 50:50。
+  - 手臂写入 h5 attrs 和 meta，转换时按同样的参数重放，保证重建出同一个场景。
+- **数据集**：`~/project/xle_kitchen_data/lerobot/xle_kitchen_pnp_v2`，LeRobot v2.1 格式，42 GB。
+  - 10,150 条 episode：面包 3356、水果 3278、杯子 3516；
+  - 4,146,828 帧（30 fps 下约 38.4 小时），66 种指令，153 个拿取物体模型，左右臂各 5075 条；
+  - 用 openpi 固定版本的 lerobot 校验 100 个样本，通过。
+  - v1（1500 条）保留不动；环境代码改动后，v1 的原始数据不保证还能重放。
+- **采集**：56 个 worker，约 1 小时。采集中实际成功率：面包 68%、水果 58%、杯子 49%。原始数据 2.0 GB。
+- **转换中遇到的问题与修复**（`98b7be5`）：
+  - 主进程没有关闭已结束 worker 的文件描述符，转到约 3850 条时报 "Too many open files" 退出。现在会回收 worker。
+  - 每条 episode 的结果写入 `.progress/`，可以断点续转。
+  - 渲染分到 3 块空闲 GPU，36 个 worker，1.9 条/秒，10k 条约 1.5 小时。
+  - 每个带渲染的 worker 约占 5.4 GB 内存，48 个 worker 会超出 250 GB 的上限。

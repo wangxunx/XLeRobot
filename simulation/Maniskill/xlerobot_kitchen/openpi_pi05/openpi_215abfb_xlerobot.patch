@@ -1,0 +1,171 @@
+diff --git a/src/openpi/policies/xlerobot_policy.py b/src/openpi/policies/xlerobot_policy.py
+new file mode 100644
+index 0000000..c1af08a
+--- /dev/null
++++ b/src/openpi/policies/xlerobot_policy.py
+@@ -0,0 +1,71 @@
++"""XLeRobot (dual SO-101 arms + head camera) policy transforms for openpi.
++
++Dataset: LeRobot v2.1 written by XLeRobot simulation/Maniskill/xlerobot_kitchen/to_lerobot.py
++(same keys/order/units as the real robot, software/src/robots/xlerobot):
++
++  observation.state / action (17): left arm 5 joints + gripper, right arm 5 joints + gripper,
++      head_motor_1/2, x.vel, y.vel, theta.vel   (joints in degrees, grippers 0..100)
++  observation.images.head / left_wrist / right_wrist
++
++The base velocity dims are always zero in the kitchen data (the cart does not move), so the
++model sees the first 14 dims; XLeRobotOutputs pads the base back to 17 for the robot.
++"""
++
++import dataclasses
++
++import einops
++import numpy as np
++
++from openpi import transforms
++from openpi.models import model as _model
++
++ARM_HEAD_DIMS = 14  # left arm 6 + right arm 6 + head 2
++ROBOT_DIMS = 17  # + x.vel, y.vel, theta.vel
++
++
++def make_xlerobot_example() -> dict:
++    return {
++        "observation/state": np.random.rand(ROBOT_DIMS).astype(np.float32),
++        "observation/head": np.random.randint(256, size=(360, 480, 3), dtype=np.uint8),
++        "observation/left_wrist": np.random.randint(256, size=(240, 320, 3), dtype=np.uint8),
++        "observation/right_wrist": np.random.randint(256, size=(240, 320, 3), dtype=np.uint8),
++        "prompt": "put the apple in the bowl",
++    }
++
++
++def _parse_image(image) -> np.ndarray:
++    image = np.asarray(image)
++    if np.issubdtype(image.dtype, np.floating):
++        image = (255 * image).astype(np.uint8)
++    if image.shape[0] == 3:
++        image = einops.rearrange(image, "c h w -> h w c")
++    return image
++
++
++@dataclasses.dataclass(frozen=True)
++class XLeRobotInputs(transforms.DataTransformFn):
++    model_type: _model.ModelType
++
++    def __call__(self, data: dict) -> dict:
++        inputs = {
++            "state": np.asarray(data["observation/state"])[..., :ARM_HEAD_DIMS],
++            "image": {
++                "base_0_rgb": _parse_image(data["observation/head"]),
++                "left_wrist_0_rgb": _parse_image(data["observation/left_wrist"]),
++                "right_wrist_0_rgb": _parse_image(data["observation/right_wrist"]),
++            },
++            "image_mask": {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.True_, "right_wrist_0_rgb": np.True_},
++        }
++        if "actions" in data:
++            inputs["actions"] = np.asarray(data["actions"])[..., :ARM_HEAD_DIMS]
++        if "prompt" in data:
++            inputs["prompt"] = data["prompt"]
++        return inputs
++
++
++@dataclasses.dataclass(frozen=True)
++class XLeRobotOutputs(transforms.DataTransformFn):
++    def __call__(self, data: dict) -> dict:
++        actions = np.asarray(data["actions"][..., :ARM_HEAD_DIMS])
++        base = np.zeros(actions.shape[:-1] + (ROBOT_DIMS - ARM_HEAD_DIMS,), dtype=actions.dtype)
++        return {"actions": np.concatenate([actions, base], axis=-1)}
+diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
+index 4ca47e1..6b1a875 100644
+--- a/src/openpi/training/config.py
++++ b/src/openpi/training/config.py
+@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
+ import openpi.policies.aloha_policy as aloha_policy
+ import openpi.policies.droid_policy as droid_policy
+ import openpi.policies.libero_policy as libero_policy
++import openpi.policies.xlerobot_policy as xlerobot_policy
+ import openpi.shared.download as _download
+ import openpi.shared.normalize as _normalize
+ import openpi.training.droid_rlds_dataset as droid_rlds_dataset
+@@ -278,6 +279,50 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
+         )
+ 
+ 
++@dataclasses.dataclass(frozen=True)
++class LeRobotXLeRobotDataConfig(DataConfigFactory):
++    """XLeRobot LeRobot datasets (sim kitchen data, real robot recordings with use_degrees=True).
++
++    Actions in the dataset are absolute joint targets; joints are converted to deltas relative to
++    the current state, grippers stay absolute.
++    """
++
++    @override
++    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
++        repack_transform = _transforms.Group(
++            inputs=[
++                _transforms.RepackTransform(
++                    {
++                        "observation/head": "observation.images.head",
++                        "observation/left_wrist": "observation.images.left_wrist",
++                        "observation/right_wrist": "observation.images.right_wrist",
++                        "observation/state": "observation.state",
++                        "actions": "action",
++                        "prompt": "prompt",
++                    }
++                )
++            ]
++        )
++        data_transforms = _transforms.Group(
++            inputs=[xlerobot_policy.XLeRobotInputs(model_type=model_config.model_type)],
++            outputs=[xlerobot_policy.XLeRobotOutputs()],
++        )
++        # left arm 5 joints (delta), gripper (abs), right arm 5 joints (delta), gripper (abs), head 2 (delta)
++        delta_action_mask = _transforms.make_bool_mask(5, -1, 5, -1, 2)
++        data_transforms = data_transforms.push(
++            inputs=[_transforms.DeltaActions(delta_action_mask)],
++            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
++        )
++        model_transforms = ModelTransformFactory()(model_config)
++        return dataclasses.replace(
++            self.create_base_config(assets_dirs, model_config),
++            repack_transforms=repack_transform,
++            data_transforms=data_transforms,
++            model_transforms=model_transforms,
++            action_sequence_keys=("action",),
++        )
++
++
+ @dataclasses.dataclass(frozen=True)
+ class LeRobotLiberoDataConfig(DataConfigFactory):
+     """
+@@ -762,6 +807,30 @@ _CONFIGS = [
+         num_train_steps=30_000,
+     ),
+     #
++    # XLeRobot (sim kitchen pick-and-place, LeRobot dataset under $HF_LEROBOT_HOME/<repo_id>).
++    #
++    TrainConfig(
++        name="pi05_xlerobot_kitchen",
++        model=pi0_config.Pi0Config(pi05=True, action_horizon=30),  # 1 s at 30 fps
++        data=LeRobotXLeRobotDataConfig(
++            repo_id="xle_kitchen_pnp_v2",
++            base_config=DataConfig(prompt_from_task=True),
++        ),
++        batch_size=32,
++        lr_schedule=_optimizer.CosineDecaySchedule(
++            warmup_steps=1_000,
++            peak_lr=5e-5,
++            decay_steps=30_000,
++            decay_lr=5e-6,
++        ),
++        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
++        ema_decay=None,
++        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++        pytorch_weight_path="/home/xunwang2/project/xle_pi05/checkpoints/pi05_base_pytorch_bf16",
++        num_train_steps=30_000,
++        num_workers=16,
++    ),
++    #
+     # Fine-tuning Aloha configs.
+     #
+     # This is a test config that is used to illustate how train on a custom LeRobot dataset.

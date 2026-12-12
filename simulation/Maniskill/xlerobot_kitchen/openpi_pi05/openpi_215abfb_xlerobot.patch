@@ -1,3 +1,119 @@
+diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
+index c7ddd2b..5f14bc2 100644
+--- a/scripts/train_pytorch.py
++++ b/scripts/train_pytorch.py
+@@ -328,9 +328,12 @@ def train_loop(config: _config.TrainConfig):
+                 raise FileNotFoundError(f"No valid checkpoints found in {exp_checkpoint_dir} for resume")
+         else:
+             raise FileNotFoundError(f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume")
+-    elif config.overwrite and config.checkpoint_dir.exists():
++    elif config.overwrite and config.checkpoint_dir.exists() and is_main:
++        # only rank 0 deletes (all ranks deleting/creating concurrently raced: FileNotFoundError)
+         shutil.rmtree(config.checkpoint_dir)
+         logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
++    if use_ddp:
++        torch.distributed.barrier()
+ 
+     # Create checkpoint directory with experiment name
+     if not resuming:
+@@ -429,11 +432,26 @@ def train_loop(config: _config.TrainConfig):
+         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
+         logging.info("Enabled memory optimizations for 8+ GPU training")
+ 
++    # Optionally freeze parameters (e.g. the 257k-token embedding table and the unused LM heads):
++    # with bf16 AdamW every trainable parameter costs ~8 bytes, which decides whether pi0.5
++    # fits on a 32 GB card. Done before DDP wraps the model so DDP only syncs trainable params.
++    n_frozen = 0
++    for name, param in model.named_parameters():
++        if any(pat in name for pat in config.pytorch_freeze_patterns):
++            param.requires_grad_(False)
++            n_frozen += param.numel()
++    if is_main:
++        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
++        logging.info(
++            f"Trainable params: {n_train / 1e9:.3f}B, frozen: {n_frozen / 1e9:.3f}B "
++            f"(patterns {config.pytorch_freeze_patterns})"
++        )
++
+     if use_ddp:
+         model = torch.nn.parallel.DistributedDataParallel(
+             model,
+             device_ids=[device.index] if device.type == "cuda" else None,
+-            find_unused_parameters=True,  # Disable for memory efficiency
++            find_unused_parameters=config.pytorch_ddp_find_unused_parameters,
+             gradient_as_bucket_view=True,  # Enable for memory efficiency
+             static_graph=world_size >= 8,  # Enable for 8+ GPUs
+         )
+@@ -455,12 +473,16 @@ def train_loop(config: _config.TrainConfig):
+     end_lr = config.lr_schedule.decay_lr
+ 
+     # Create optimizer with config parameters
++    trainable = [p for p in model.parameters() if p.requires_grad]
+     optim = torch.optim.AdamW(
+-        model.parameters(),
++        trainable,
+         lr=peak_lr,
+         betas=(config.optimizer.b1, config.optimizer.b2),
+         eps=config.optimizer.eps,
+         weight_decay=config.optimizer.weight_decay,
++        # foreach=True (default) allocates temporaries for the whole parameter group during
++        # step(), several GB at pi0.5 scale
++        foreach=config.pytorch_optimizer_foreach,
+     )
+ 
+     # Load checkpoint if resuming
+@@ -511,10 +533,12 @@ def train_loop(config: _config.TrainConfig):
+         if use_ddp and hasattr(loader, "set_epoch"):
+             loader.set_epoch(global_step // len(loader))
+ 
++        t_wait0 = time.time()
+         for observation, actions in loader:
+             # Check if we've reached the target number of steps
+             if global_step >= config.num_train_steps:
+                 break
++            t_data = time.time() - t_wait0  # time spent waiting for this batch
+ 
+             # The unified data loader returns (observation, actions) tuple
+             observation = jax.tree.map(lambda x: x.to(device), observation)  # noqa: PLW2901
+@@ -555,11 +579,15 @@ def train_loop(config: _config.TrainConfig):
+                     param.grad.detach_()
+                     param.grad = None
+ 
+-            # Collect stats
++            # Collect stats (loss.item() synchronises, so t_step covers the GPU work)
+             if is_main:
++                loss_value = loss.item()
++                t_step = time.time() - t_wait0 - t_data
+                 infos.append(
+                     {
+-                        "loss": loss.item(),
++                        "data_time": t_data,
++                        "step_time": t_step,
++                        "loss": loss_value,
+                         "learning_rate": optim.param_groups[0]["lr"],
+                         "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
+                     }
+@@ -579,8 +607,11 @@ def train_loop(config: _config.TrainConfig):
+                     ]
+                     if len(vals) > 0:
+                         avg_grad_norm = sum(vals) / len(vals)
++                avg_data = sum(info["data_time"] for info in infos) / len(infos)
++                avg_step = sum(info["step_time"] for info in infos) / len(infos)
+                 logging.info(
+-                    f"step={global_step} loss={avg_loss:.4f} lr={avg_lr:.2e} grad_norm={avg_grad_norm:.2f} time={elapsed:.1f}s"
++                    f"step={global_step} loss={avg_loss:.4f} lr={avg_lr:.2e} grad_norm={avg_grad_norm:.2f} time={elapsed:.1f}s "
++                    f"data_wait={avg_data:.2f}s/step compute={avg_step:.2f}s/step"
+                     if avg_grad_norm is not None
+                     else f"step={global_step} loss={avg_loss:.4f} lr={avg_lr:.2e} time={elapsed:.1f}s"
+                 )
+@@ -601,6 +632,7 @@ def train_loop(config: _config.TrainConfig):
+                 infos = []  # Reset stats collection
+ 
+             global_step += 1
++            t_wait0 = time.time()
+             # Save checkpoint using the new mechanism
+             save_checkpoint(model, optim, global_step, config, is_main, data_config)
+ 
 diff --git a/src/openpi/policies/xlerobot_policy.py b/src/openpi/policies/xlerobot_policy.py
 new file mode 100644
 index 0000000..c1af08a
@@ -76,7 +192,7 @@ index 0000000..c1af08a
 +        base = np.zeros(actions.shape[:-1] + (ROBOT_DIMS - ARM_HEAD_DIMS,), dtype=actions.dtype)
 +        return {"actions": np.concatenate([actions, base], axis=-1)}
 diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
-index 4ca47e1..6b1a875 100644
+index 4ca47e1..76c43d6 100644
 --- a/src/openpi/training/config.py
 +++ b/src/openpi/training/config.py
 @@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
@@ -138,7 +254,20 @@ index 4ca47e1..6b1a875 100644
  @dataclasses.dataclass(frozen=True)
  class LeRobotLiberoDataConfig(DataConfigFactory):
      """
-@@ -762,6 +807,30 @@ _CONFIGS = [
+@@ -484,6 +529,12 @@ class TrainConfig:
+ 
+     # Precision for PyTorch training.
+     pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
++    # Parameters whose name contains any of these substrings are frozen (PyTorch trainer only).
++    pytorch_freeze_patterns: tuple[str, ...] = ()
++    # torch.optim.AdamW(foreach=...); False lowers the optimizer-step memory peak.
++    pytorch_optimizer_foreach: bool | None = None
++    # DistributedDataParallel(find_unused_parameters=...); True traverses the graph every step.
++    pytorch_ddp_find_unused_parameters: bool = True
+ 
+     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
+     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
+@@ -762,6 +813,42 @@ _CONFIGS = [
          num_train_steps=30_000,
      ),
      #
@@ -162,6 +291,18 @@ index 4ca47e1..6b1a875 100644
 +        ema_decay=None,
 +        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
 +        pytorch_weight_path="/home/xunwang2/project/xle_pi05/checkpoints/pi05_base_pytorch_bf16",
++        # 32 GB Radeon AI PRO R9700: the full model + bf16 AdamW does not fit; the LM heads are
++        # unused by flow matching and the token embeddings barely matter for a few dozen prompts
++        # + the last PaliGemma layer after attention and the final norm: the action expert only
++        # reads the VLM's per-layer K/V, so these get no gradient (and force DDP's slow
++        # find_unused_parameters mode)
++        pytorch_freeze_patterns=(
++            "lm_head", "embed_tokens",
++            "language_model.layers.17.self_attn.o_proj", "language_model.layers.17.mlp",
++            "language_model.layers.17.post_attention_layernorm", "language_model.norm",
++        ),
++        pytorch_ddp_find_unused_parameters=False,
++        pytorch_optimizer_foreach=False,
 +        num_train_steps=30_000,
 +        num_workers=16,
 +    ),

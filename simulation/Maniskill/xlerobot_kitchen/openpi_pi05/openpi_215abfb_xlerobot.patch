@@ -1,8 +1,30 @@
 diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
-index c7ddd2b..5f14bc2 100644
+index c7ddd2b..be56c44 100644
 --- a/scripts/train_pytorch.py
 +++ b/scripts/train_pytorch.py
-@@ -328,9 +328,12 @@ def train_loop(config: _config.TrainConfig):
+@@ -189,6 +189,21 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
+ 
+         logging.info(f"Saved checkpoint at step {global_step} -> {final_ckpt_dir}")
+ 
++        # Retention (upstream keeps every checkpoint, ~18 GB each for pi0.5 incl. bf16 AdamW state):
++        # older checkpoints are removed, except steps divisible by keep_period, which are kept
++        # weights-only (optimizer state dropped) for later evaluation.
++        for old in config.checkpoint_dir.iterdir():
++            if not old.name.isdigit() or int(old.name) >= global_step:
++                continue
++            if config.keep_period and int(old.name) % config.keep_period == 0:
++                opt_file = old / "optimizer.pt"
++                if opt_file.exists():
++                    opt_file.unlink()
++                    logging.info(f"Kept weights of checkpoint {old.name}, dropped its optimizer state")
++            else:
++                shutil.rmtree(old)
++                logging.info(f"Removed old checkpoint {old.name}")
++
+         # Log checkpoint to wandb
+         if config.wandb_enabled:
+             wandb.log({"checkpoint_step": global_step}, step=global_step)
+@@ -328,9 +343,12 @@ def train_loop(config: _config.TrainConfig):
                  raise FileNotFoundError(f"No valid checkpoints found in {exp_checkpoint_dir} for resume")
          else:
              raise FileNotFoundError(f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume")
@@ -16,7 +38,7 @@ index c7ddd2b..5f14bc2 100644
  
      # Create checkpoint directory with experiment name
      if not resuming:
-@@ -429,11 +432,26 @@ def train_loop(config: _config.TrainConfig):
+@@ -429,11 +447,26 @@ def train_loop(config: _config.TrainConfig):
          os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
          logging.info("Enabled memory optimizations for 8+ GPU training")
  
@@ -44,7 +66,7 @@ index c7ddd2b..5f14bc2 100644
              gradient_as_bucket_view=True,  # Enable for memory efficiency
              static_graph=world_size >= 8,  # Enable for 8+ GPUs
          )
-@@ -455,12 +473,16 @@ def train_loop(config: _config.TrainConfig):
+@@ -455,12 +488,16 @@ def train_loop(config: _config.TrainConfig):
      end_lr = config.lr_schedule.decay_lr
  
      # Create optimizer with config parameters
@@ -62,7 +84,7 @@ index c7ddd2b..5f14bc2 100644
      )
  
      # Load checkpoint if resuming
-@@ -511,10 +533,12 @@ def train_loop(config: _config.TrainConfig):
+@@ -511,10 +548,12 @@ def train_loop(config: _config.TrainConfig):
          if use_ddp and hasattr(loader, "set_epoch"):
              loader.set_epoch(global_step // len(loader))
  
@@ -75,7 +97,7 @@ index c7ddd2b..5f14bc2 100644
  
              # The unified data loader returns (observation, actions) tuple
              observation = jax.tree.map(lambda x: x.to(device), observation)  # noqa: PLW2901
-@@ -555,11 +579,15 @@ def train_loop(config: _config.TrainConfig):
+@@ -555,11 +594,15 @@ def train_loop(config: _config.TrainConfig):
                      param.grad.detach_()
                      param.grad = None
  
@@ -93,7 +115,7 @@ index c7ddd2b..5f14bc2 100644
                          "learning_rate": optim.param_groups[0]["lr"],
                          "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
                      }
-@@ -579,8 +607,11 @@ def train_loop(config: _config.TrainConfig):
+@@ -579,8 +622,11 @@ def train_loop(config: _config.TrainConfig):
                      ]
                      if len(vals) > 0:
                          avg_grad_norm = sum(vals) / len(vals)
@@ -106,7 +128,7 @@ index c7ddd2b..5f14bc2 100644
                      if avg_grad_norm is not None
                      else f"step={global_step} loss={avg_loss:.4f} lr={avg_lr:.2e} time={elapsed:.1f}s"
                  )
-@@ -601,6 +632,7 @@ def train_loop(config: _config.TrainConfig):
+@@ -601,6 +647,7 @@ def train_loop(config: _config.TrainConfig):
                  infos = []  # Reset stats collection
  
              global_step += 1

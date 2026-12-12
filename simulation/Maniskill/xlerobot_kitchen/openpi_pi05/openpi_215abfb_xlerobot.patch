@@ -1,5 +1,5 @@
 diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
-index c7ddd2b..be56c44 100644
+index c7ddd2b..41d2ad0 100644
 --- a/scripts/train_pytorch.py
 +++ b/scripts/train_pytorch.py
 @@ -189,6 +189,21 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
@@ -97,7 +97,47 @@ index c7ddd2b..be56c44 100644
  
              # The unified data loader returns (observation, actions) tuple
              observation = jax.tree.map(lambda x: x.to(device), observation)  # noqa: PLW2901
-@@ -555,11 +594,15 @@ def train_loop(config: _config.TrainConfig):
+@@ -525,6 +564,14 @@ def train_loop(config: _config.TrainConfig):
+             for pg in optim.param_groups:
+                 pg["lr"] = lr_schedule(global_step)
+ 
++            phase = bool(os.environ.get("OPENPI_PHASE_TIMING"))
++
++            def _mark():
++                if phase:
++                    torch.cuda.synchronize()
++                return time.time()
++
++            t0 = _mark()
+             # Forward pass
+             losses = model(observation, actions)
+             # Ensure losses is a tensor and handle different return types
+@@ -535,8 +582,10 @@ def train_loop(config: _config.TrainConfig):
+ 
+             loss = losses.mean()
+ 
++            t1 = _mark()
+             # Backward pass
+             loss.backward()
++            t2 = _mark()
+ 
+             # Log memory usage after backward pass
+             if global_step < 5 and is_main and torch.cuda.is_available():
+@@ -545,9 +594,13 @@ def train_loop(config: _config.TrainConfig):
+             # Gradient clipping
+             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
+ 
++            t3 = _mark()
+             # Optimizer step
+             optim.step()
+             optim.zero_grad(set_to_none=True)
++            t4 = _mark()
++            if phase and is_main:
++                logging.info(f"phase step={global_step} fwd={t1 - t0:.2f} bwd+allreduce={t2 - t1:.2f} clip={t3 - t2:.2f} opt={t4 - t3:.2f}")
+ 
+             # Clear gradients more aggressively
+             for param in model.parameters():
+@@ -555,11 +608,15 @@ def train_loop(config: _config.TrainConfig):
                      param.grad.detach_()
                      param.grad = None
  
@@ -115,7 +155,7 @@ index c7ddd2b..be56c44 100644
                          "learning_rate": optim.param_groups[0]["lr"],
                          "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
                      }
-@@ -579,8 +622,11 @@ def train_loop(config: _config.TrainConfig):
+@@ -579,8 +636,11 @@ def train_loop(config: _config.TrainConfig):
                      ]
                      if len(vals) > 0:
                          avg_grad_norm = sum(vals) / len(vals)
@@ -128,7 +168,7 @@ index c7ddd2b..be56c44 100644
                      if avg_grad_norm is not None
                      else f"step={global_step} loss={avg_loss:.4f} lr={avg_lr:.2e} time={elapsed:.1f}s"
                  )
-@@ -601,6 +647,7 @@ def train_loop(config: _config.TrainConfig):
+@@ -601,6 +661,7 @@ def train_loop(config: _config.TrainConfig):
                  infos = []  # Reset stats collection
  
              global_step += 1

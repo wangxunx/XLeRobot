@@ -14,7 +14,8 @@ N=$(echo $GPUS | tr ',' '\n' | grep -c .)
 CK=$W/checkpoints/train/pi05_xlerobot_kitchen/$EXP
 RESUME=""; [ -d "$CK" ] && ls $CK | grep -qE '^[0-9]+$' && RESUME="--resume"
 echo "=== $(date) GPUs(HIP)=$GPUS nproc=$N batch=$BATCH steps=$STEPS exp=$EXP $RESUME"
-HIP_VISIBLE_DEVICES=$GPUS $W/venv/bin/torchrun --standalone --nnodes=1 --nproc_per_node=$N scripts/train_pytorch.py \
+HIP_VISIBLE_DEVICES=$GPUS $W/venv/bin/torchrun --standalone --nnodes=1 --nproc_per_node=$N --no-python \
+  $W/numa_wrap.sh $W/venv/bin/python scripts/train_pytorch.py \
   pi05_xlerobot_kitchen --exp_name $EXP $RESUME --no-wandb-enabled --batch-size $BATCH --num-train-steps $STEPS \
   --log-interval 50 --save-interval ${SAVE:-2000} --keep-period ${KEEP:-10000} --num-workers $NW \
   --checkpoint-base-dir $W/checkpoints/train

@@ -254,7 +254,7 @@ index 0000000..c1af08a
 +        base = np.zeros(actions.shape[:-1] + (ROBOT_DIMS - ARM_HEAD_DIMS,), dtype=actions.dtype)
 +        return {"actions": np.concatenate([actions, base], axis=-1)}
 diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
-index 4ca47e1..76c43d6 100644
+index 4ca47e1..337062d 100644
 --- a/src/openpi/training/config.py
 +++ b/src/openpi/training/config.py
 @@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
@@ -329,7 +329,7 @@ index 4ca47e1..76c43d6 100644
  
      lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
      optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
-@@ -762,6 +813,42 @@ _CONFIGS = [
+@@ -762,6 +813,44 @@ _CONFIGS = [
          num_train_steps=30_000,
      ),
      #
@@ -337,7 +337,9 @@ index 4ca47e1..76c43d6 100644
 +    #
 +    TrainConfig(
 +        name="pi05_xlerobot_kitchen",
-+        model=pi0_config.Pi0Config(pi05=True, action_horizon=30),  # 1 s at 30 fps
++        # 1 s at 30 fps; eager inference (max-autotune compile blocks the websocket server for
++        # minutes on the first request, clients drop it on keepalive timeout)
++        model=pi0_config.Pi0Config(pi05=True, action_horizon=30, pytorch_compile_mode=None),
 +        data=LeRobotXLeRobotDataConfig(
 +            repo_id="xle_kitchen_pnp_v2",
 +            base_config=DataConfig(prompt_from_task=True),

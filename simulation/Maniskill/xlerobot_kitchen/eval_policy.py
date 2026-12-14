@@ -8,7 +8,7 @@ this client steps the ManiSkill env (CPU physics, GPU rendering) and talks to it
                           units via joint_map.yaml), prompt (the episode instruction)
   policy -> env:          action chunk [H, 17] in real-robot units -> pd_joint_pos_dual_arm
                           actions (degrees -> rad, gripper 0..100 -> jaw rad, head absolute ->
-                          normalised delta); the first --execute steps are run, then replan.
+                          normalised delta, or held still with the default --hold-head); the first --execute steps are run, then replan.
 
 Seeds default to a held-out range (collection used 100000+ / 200000+ / 400000+).
 
@@ -34,10 +34,10 @@ TASKS = ["XLeKitchen-PnPBread-v1", "XLeKitchen-PnPFruit-v1", "XLeKitchen-PnPMug-
 class ActionMapper:
     """Inverse of to_lerobot.JointMap: real-robot action (17) -> sim controller action (16)."""
 
-    def __init__(self, jm):
+    def __init__(self, jm, hold_head: bool = True):
         from xlerobot_kitchen.kitchen_env import ARM1, ARM2, GRIPPER_ACTION_SCALE, JAW_RANGE
 
-        self.jm, self.arm1, self.arm2 = jm, ARM1, ARM2
+        self.jm, self.arm1, self.arm2, self.hold_head = jm, ARM1, ARM2, hold_head
         self.scale, self.jaw_range = GRIPPER_ACTION_SCALE, JAW_RANGE
         self.idx = {spec["sim"]: i for i, spec in enumerate(jm.keys)}
 
@@ -52,8 +52,9 @@ class ActionMapper:
         for k, jaw in ((10, "Jaw"), (11, "Jaw_2")):
             q = np.clip(a[self.idx[jaw]], 0, 100) / 100.0 * self.jm.jaw_open
             out[k] = np.clip(q, *self.jaw_range) / self.scale
+        # pi05_xlerobot_kitchen predicts the 12 arm dims only (head/base come back as 0): keep the head still.
         for k, j in ((12, "head_pan_joint"), (13, "head_tilt_joint")):  # delta controller, +-0.1 rad/step
-            out[k] = np.clip((self._rad(a, j) - qpos[qidx[j]]) / 0.1, -1, 1)
+            out[k] = 0.0 if self.hold_head else np.clip((self._rad(a, j) - qpos[qidx[j]]) / 0.1, -1, 1)
         out[14] = a[self.idx["base_forward"]]
         out[15] = np.radians(a[self.idx["base_yaw"]])
         return out
@@ -68,6 +69,7 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--execute", type=int, default=10, help="actions executed per chunk before replanning")
     ap.add_argument("--max-steps", type=int, default=600)
+    ap.add_argument("--policy-head", action="store_true", help="follow the policy's head actions instead of holding the head")
     ap.add_argument("--render-device", default="auto")
     ap.add_argument("--video-dir", default=None, help="save head-camera mp4 of the first episodes here")
     ap.add_argument("--videos", type=int, default=3)
@@ -81,7 +83,7 @@ def main():
     from xlerobot_kitchen.to_lerobot import JointMap, encode_video, pick_render_devices
 
     jm = JointMap()
-    mapper = ActionMapper(jm)
+    mapper = ActionMapper(jm, hold_head=not args.policy_head)
     qidx = {n: i for i, n in enumerate(QPOS_NAMES)}
     device = pick_render_devices(1)[0] if args.render_device == "auto" else args.render_device
     client = websocket_client_policy.WebsocketClientPolicy(host=args.host, port=args.port)

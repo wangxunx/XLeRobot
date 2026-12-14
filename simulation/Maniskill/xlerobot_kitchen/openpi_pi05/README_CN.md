@@ -24,7 +24,10 @@ HF_LEROBOT_HOME=~/project/xle_kitchen_data/lerobot python scripts/compute_norm_s
 ## 配置 `pi05_xlerobot_kitchen`
 - **输入**：
   - 头部、左腕、右腕三路相机，分别对应 π0.5 的 `base_0_rgb`、`left_wrist_0_rgb`、`right_wrist_0_rgb`；
-  - state/action 只取前 14 维（两臂 6+6、头部 2），底盘 3 维恒为 0，推理输出时补回 0。
-- **动作**：数据中是绝对关节角。关节和头部转为相对当前状态的增量（delta），夹爪保持绝对值。
+  - state/action 只取前 12 维（两臂各 5 关节 + 夹爪）。头部 2 维、底盘 3 维在厨房数据里恒定，推理输出时补 0，评测客户端保持头部不动。
+  - 原因：恒定维度的 q01..q99 范围≈0（头部俯仰 8e-5°），quantile 归一化会把物理抖动放大上千倍；
+    第一次训练（14 维）在 4350 步发散为 NaN。
+- **动作**：数据中是绝对关节角。关节转为相对当前状态的增量（delta），夹爪保持绝对值。
+- **训练保护**：`train_pytorch.py` 在梯度范数非有限时跳过该步更新（超过 100 次则报错退出）。
   - action_horizon=30，即 30 fps 下 1 秒。
 - **训练超参**：batch 32，lr 5e-5，余弦衰减，warmup 1k 步，训练 30k 步。

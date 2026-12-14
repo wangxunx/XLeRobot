@@ -1,5 +1,5 @@
 diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
-index c7ddd2b..41d2ad0 100644
+index c7ddd2b..736741e 100644
 --- a/scripts/train_pytorch.py
 +++ b/scripts/train_pytorch.py
 @@ -189,6 +189,21 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
@@ -123,11 +123,21 @@ index c7ddd2b..41d2ad0 100644
  
              # Log memory usage after backward pass
              if global_step < 5 and is_main and torch.cuda.is_available():
-@@ -545,9 +594,13 @@ def train_loop(config: _config.TrainConfig):
+@@ -545,9 +594,23 @@ def train_loop(config: _config.TrainConfig):
              # Gradient clipping
              grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
  
 +            t3 = _mark()
++            # Skip the update on non-finite gradients: one bad batch otherwise poisons the bf16
++            # weights for good (the first XLeRobot run went NaN at step 4350 and never recovered).
++            if not torch.isfinite(grad_norm):
++                optim.zero_grad(set_to_none=True)
++                if is_main:
++                    logging.warning(f"step={global_step}: non-finite grad norm ({grad_norm}), update skipped")
++                n_skipped = globals().get("_n_skipped", 0) + 1
++                globals()["_n_skipped"] = n_skipped
++                if n_skipped > 100:
++                    raise RuntimeError("more than 100 non-finite gradient steps")
              # Optimizer step
              optim.step()
              optim.zero_grad(set_to_none=True)
@@ -137,7 +147,7 @@ index c7ddd2b..41d2ad0 100644
  
              # Clear gradients more aggressively
              for param in model.parameters():
-@@ -555,11 +608,15 @@ def train_loop(config: _config.TrainConfig):
+@@ -555,11 +618,15 @@ def train_loop(config: _config.TrainConfig):
                      param.grad.detach_()
                      param.grad = None
  
@@ -155,7 +165,7 @@ index c7ddd2b..41d2ad0 100644
                          "learning_rate": optim.param_groups[0]["lr"],
                          "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
                      }
-@@ -579,8 +636,11 @@ def train_loop(config: _config.TrainConfig):
+@@ -579,8 +646,11 @@ def train_loop(config: _config.TrainConfig):
                      ]
                      if len(vals) > 0:
                          avg_grad_norm = sum(vals) / len(vals)
@@ -168,7 +178,7 @@ index c7ddd2b..41d2ad0 100644
                      if avg_grad_norm is not None
                      else f"step={global_step} loss={avg_loss:.4f} lr={avg_lr:.2e} time={elapsed:.1f}s"
                  )
-@@ -601,6 +661,7 @@ def train_loop(config: _config.TrainConfig):
+@@ -601,6 +671,7 @@ def train_loop(config: _config.TrainConfig):
                  infos = []  # Reset stats collection
  
              global_step += 1
@@ -178,10 +188,10 @@ index c7ddd2b..41d2ad0 100644
  
 diff --git a/src/openpi/policies/xlerobot_policy.py b/src/openpi/policies/xlerobot_policy.py
 new file mode 100644
-index 0000000..c1af08a
+index 0000000..bac9a4c
 --- /dev/null
 +++ b/src/openpi/policies/xlerobot_policy.py
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,74 @@
 +"""XLeRobot (dual SO-101 arms + head camera) policy transforms for openpi.
 +
 +Dataset: LeRobot v2.1 written by XLeRobot simulation/Maniskill/xlerobot_kitchen/to_lerobot.py
@@ -191,8 +201,11 @@ index 0000000..c1af08a
 +      head_motor_1/2, x.vel, y.vel, theta.vel   (joints in degrees, grippers 0..100)
 +  observation.images.head / left_wrist / right_wrist
 +
-+The base velocity dims are always zero in the kitchen data (the cart does not move), so the
-+model sees the first 14 dims; XLeRobotOutputs pads the base back to 17 for the robot.
++The model sees the 12 arm + gripper dims only. In the kitchen data the head never moves and
++the base velocity is always zero: their quantile ranges are ~0 (head tilt q01..q99 = 8e-5 deg),
++so quantile normalisation blew tiny physics jitter up to O(1000) and the first run went NaN at
++step 4350. XLeRobotOutputs returns 17 dims with head and base set to 0; the client keeps the
++head where it is (see eval_policy.py) and the base still.
 +"""
 +
 +import dataclasses
@@ -203,7 +216,7 @@ index 0000000..c1af08a
 +from openpi import transforms
 +from openpi.models import model as _model
 +
-+ARM_HEAD_DIMS = 14  # left arm 6 + right arm 6 + head 2
++ARM_DIMS = 12  # left arm 5 joints + gripper, right arm 5 joints + gripper
 +ROBOT_DIMS = 17  # + x.vel, y.vel, theta.vel
 +
 +
@@ -232,7 +245,7 @@ index 0000000..c1af08a
 +
 +    def __call__(self, data: dict) -> dict:
 +        inputs = {
-+            "state": np.asarray(data["observation/state"])[..., :ARM_HEAD_DIMS],
++            "state": np.asarray(data["observation/state"])[..., :ARM_DIMS],
 +            "image": {
 +                "base_0_rgb": _parse_image(data["observation/head"]),
 +                "left_wrist_0_rgb": _parse_image(data["observation/left_wrist"]),
@@ -241,7 +254,7 @@ index 0000000..c1af08a
 +            "image_mask": {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.True_, "right_wrist_0_rgb": np.True_},
 +        }
 +        if "actions" in data:
-+            inputs["actions"] = np.asarray(data["actions"])[..., :ARM_HEAD_DIMS]
++            inputs["actions"] = np.asarray(data["actions"])[..., :ARM_DIMS]
 +        if "prompt" in data:
 +            inputs["prompt"] = data["prompt"]
 +        return inputs
@@ -250,11 +263,11 @@ index 0000000..c1af08a
 +@dataclasses.dataclass(frozen=True)
 +class XLeRobotOutputs(transforms.DataTransformFn):
 +    def __call__(self, data: dict) -> dict:
-+        actions = np.asarray(data["actions"][..., :ARM_HEAD_DIMS])
-+        base = np.zeros(actions.shape[:-1] + (ROBOT_DIMS - ARM_HEAD_DIMS,), dtype=actions.dtype)
-+        return {"actions": np.concatenate([actions, base], axis=-1)}
++        actions = np.asarray(data["actions"][..., :ARM_DIMS])
++        rest = np.zeros(actions.shape[:-1] + (ROBOT_DIMS - ARM_DIMS,), dtype=actions.dtype)  # head, base
++        return {"actions": np.concatenate([actions, rest], axis=-1)}
 diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
-index 4ca47e1..337062d 100644
+index 4ca47e1..4d5c0cb 100644
 --- a/src/openpi/training/config.py
 +++ b/src/openpi/training/config.py
 @@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
@@ -297,8 +310,8 @@ index 4ca47e1..337062d 100644
 +            inputs=[xlerobot_policy.XLeRobotInputs(model_type=model_config.model_type)],
 +            outputs=[xlerobot_policy.XLeRobotOutputs()],
 +        )
-+        # left arm 5 joints (delta), gripper (abs), right arm 5 joints (delta), gripper (abs), head 2 (delta)
-+        delta_action_mask = _transforms.make_bool_mask(5, -1, 5, -1, 2)
++        # left arm 5 joints (delta), gripper (abs), right arm 5 joints (delta), gripper (abs)
++        delta_action_mask = _transforms.make_bool_mask(5, -1, 5, -1)
 +        data_transforms = data_transforms.push(
 +            inputs=[_transforms.DeltaActions(delta_action_mask)],
 +            outputs=[_transforms.AbsoluteActions(delta_action_mask)],

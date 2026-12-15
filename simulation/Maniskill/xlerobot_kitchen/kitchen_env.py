@@ -47,11 +47,14 @@ ARM2 = ["Rotation_2", "Pitch_2", "Elbow_2", "Wrist_Pitch_2", "Wrist_Roll_2"]  # 
 
 # Start pose for the front-mount robot (IK, see scripts/check_scene.py): TCPs at
 # (x=0.24, y=-/+0.16, z=1.04) in the base frame, 30 deg approach, i.e. ~12 cm above a 0.92 m
-# counter just past its edge. Left arm = right arm with pan and wrist-roll negated.
+# counter just past its edge. Left arm = right arm with the pan negated. The two SO-101 arms are
+# identical copies, not mirror images: negating the wrist roll as well (as v1/v2 data did) turns
+# the left gripper upside down (wrist camera underneath), and every left-arm grasp then started
+# with a 180 deg wrist flip to reach the camera-on-top grasp the IK solves for.
 # The stock "rest" keyframe folds the arms into the arm bases (self-collision) and, with the
 # front mount, into the counter.
 _READY_RIGHT = dict(Rotation=0.114, Pitch=2.326, Elbow=1.070, Wrist_Pitch=1.779, Wrist_Roll=1.571)
-READY_ARMS = {**_READY_RIGHT, **{f"{k}_2": (-v if k in ("Rotation", "Wrist_Roll") else v) for k, v in _READY_RIGHT.items()}}
+READY_ARMS = {**_READY_RIGHT, **{f"{k}_2": (-v if k == "Rotation" else v) for k, v in _READY_RIGHT.items()}}
 
 CONTROL_FREQ = 30  # matches the LeRobot dataset fps
 SIM_FREQ = 120

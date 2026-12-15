@@ -17,9 +17,11 @@ import os
 import re
 from pathlib import Path
 
+import numpy as np
 from mani_skill import ASSET_DIR
 from mani_skill.agents.registration import register_agent
 from mani_skill.agents.robots.xlerobot.xlerobot import Xlerobot
+from mani_skill.utils.structs.pose import Pose
 
 STOCK_DIR = Path(ASSET_DIR) / "robots/xlerobot"
 GEN_DIR = Path(ASSET_DIR) / "robots/xlerobot_front"
@@ -65,3 +67,20 @@ def _atomic_write(path: Path, text: str):
 class XlerobotFront(Xlerobot):
     uid = "xlerobot_front"
     urdf_path = build_front_urdf() if (STOCK_DIR / "xlerobot.urdf").exists() else ""
+
+    # The stock URDF mounts the wrist cameras with image-up along the jaw opening direction, so
+    # with the jaws opening sideways (camera on top, wrist roll +90 deg: the pose used for every
+    # grasp) the image is rotated 90 deg. The real XLeRobot wrist cameras show that pose upright
+    # with both fingers at the bottom centre (checked on the robot 2026-12-15): roll the sim
+    # cameras -90 deg about their optical axis (camera x) to match.
+    WRIST_CAMERAS = ("fetch_right_arm_camera", "fetch_left_arm_camera")
+    WRIST_CAMERA_ROLL_DEG = -90.0
+
+    @property
+    def _sensor_configs(self):
+        cfgs = super()._sensor_configs
+        h = np.radians(self.WRIST_CAMERA_ROLL_DEG) / 2
+        for c in cfgs:
+            if c.uid in self.WRIST_CAMERAS:
+                c.pose = Pose.create_from_pq([0.0, 0.0, 0.0], [np.cos(h), np.sin(h), 0.0, 0.0])
+        return cfgs

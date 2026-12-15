@@ -302,13 +302,21 @@ def main():
     finished = 0
     import queue as _q
 
+    def abort(msg):
+        # A crashed renderer (e.g. Vulkan DeviceLost on a shared GPU) can leave its siblings hung on
+        # the same device: kill them all so the caller can resume from .progress/.
+        for p in procs:
+            if p.is_alive():
+                p.kill()
+        raise SystemExit(msg)
+
     while finished < len(chunks):
         try:
             r = queue.get(timeout=60)
         except _q.Empty:
             dead = [p for p in procs if not p.is_alive() and p.exitcode not in (0, None)]
             if dead:
-                raise SystemExit(f"{len(dead)} worker(s) crashed (exit codes {[p.exitcode for p in dead]})")
+                abort(f"{len(dead)} worker(s) crashed (exit codes {[p.exitcode for p in dead]})")
             continue
         if r is None:
             finished += 1
@@ -317,7 +325,7 @@ def main():
             for p in [p for p in procs if not p.is_alive()]:
                 p.join()
                 if p.exitcode not in (0, None):
-                    raise SystemExit(f"worker crashed (exit code {p.exitcode})")
+                    abort(f"worker crashed (exit code {p.exitcode})")
                 p.close()
                 procs.remove(p)
             if launched < len(chunks):

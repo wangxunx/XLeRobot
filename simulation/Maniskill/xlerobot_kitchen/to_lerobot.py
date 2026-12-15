@@ -292,6 +292,7 @@ def main():
                          "(set XLE_WORK_HEIGHT like for collect.py)")
     render = dict(hw_profile=_robot.HW, work_height=WORK_HEIGHT, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
                   wrist_fovy_deg=_robot.XlerobotFront.WRIST_FOVY_DEG if _robot.HW == "v040" else None,
+                  head_fovy_deg=_robot.XlerobotFront.HEAD_FOVY_DEG if _robot.HW == "v040" else 91.67,
                   wrist_optical_centre_m=_robot.WRIST_LENS_FRONT if _robot.HW == "v040" else None)
     (out / ".progress").mkdir(parents=True, exist_ok=True)
     prof = out / ".progress" / "render.json"

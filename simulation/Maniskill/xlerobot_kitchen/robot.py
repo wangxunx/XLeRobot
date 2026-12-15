@@ -113,12 +113,17 @@ class XlerobotFront(Xlerobot):
     # v040: vertical FOV of the DH-200W-X1 module at 640x480 (spec D93/H84/V57 deg for 16:9; the
     # 4:3 modes crop the sides, so V stays 57 deg). Replace with the checkerboard calibration.
     WRIST_FOVY_DEG = 57.0
+    # v040 head camera: vertical FOV from one checkerboard image of the real head camera
+    # (f ~ 350 px at 640x480). Stock ManiSkill value is 1.6 rad = 92 deg.
+    HEAD_FOVY_DEG = 69.0
 
     @property
     def _sensor_configs(self):
         cfgs = super()._sensor_configs
         h = np.radians(self.WRIST_CAMERA_ROLL_DEG) / 2
         for c in cfgs:
+            if c.uid == "fetch_head" and HW == "v040":
+                c.fov = np.radians(self.HEAD_FOVY_DEG)
             if c.uid not in self.WRIST_CAMERAS:
                 continue
             if HW == "v040":

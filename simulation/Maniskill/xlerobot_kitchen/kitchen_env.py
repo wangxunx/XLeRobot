@@ -64,6 +64,9 @@ READY_ARMS = {**_READY_RIGHT, **{f"{k}_2": (-v if k == "Rotation" else v) for k,
 # equals the real setup while the kitchens stay as they are. None = robot on the kitchen floor
 # (v1-v3 data). Ready poses keep the TCPs 12 cm above the work surface (same IK recipe).
 WORK_HEIGHT = float(os.environ["XLE_WORK_HEIGHT"]) if os.environ.get("XLE_WORK_HEIGHT") else None
+# Per-episode uniform jitter of the head tilt (deg): the real head servo never parks at exactly the
+# same angle. Drawn at reset, so it is part of the recorded state (replays reproduce it).
+HEAD_TILT_JITTER_DEG = float(os.environ.get("XLE_HEAD_TILT_JITTER_DEG", "0"))
 READY_RIGHT_BY_WORK_HEIGHT = {
     None: _READY_RIGHT,
     # 0.74 m desk: TCP (0.24, -0.16) in the base frame, 12 cm above the desk, 50 deg approach
@@ -241,7 +244,11 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
             for name, v in ready_arms(self.work_height).items():
                 q[QIDX[name]] = v
             q[QIDX["Jaw"]] = q[QIDX["Jaw_2"]] = 0.0
-        q[QIDX["head_tilt_joint"]] = self.head_tilt
+        tilt = self.head_tilt
+        if HEAD_TILT_JITTER_DEG > 0:
+            tilt += np.radians(self._episode_rng.uniform(-HEAD_TILT_JITTER_DEG, HEAD_TILT_JITTER_DEG))
+        self.episode_head_tilt = float(tilt)
+        q[QIDX["head_tilt_joint"]] = tilt
         return q
 
     # ---- task API (overridden by tasks) ----------------------------------------------------

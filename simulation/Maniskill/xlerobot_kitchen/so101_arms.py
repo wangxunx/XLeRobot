@@ -51,8 +51,13 @@ def _origin(t):
     return 'xyz="{:.6g} {:.6g} {:.6g}" rpy="{:.6g} {:.6g} {:.6g}"'.format(*t[:3, 3], *_rpy(t))
 
 
+# The real XLeRobot arms wear black fabric sleeves from the shoulder to the wrist.
+SLEEVE_LINKS = ("shoulder_link", "upper_arm_link", "lower_arm_link", "wrist_link")
+SLEEVE_RGBA = "0.05 0.05 0.05 1"
+
+
 def arm_xml(suffix: str, pan_axis_xyz, parent: str, t_fj_gl: np.ndarray, mesh_dir: str = "meshes_so101",
-            materials: dict | None = None) -> str:
+            materials: dict | None = None, sleeves: bool = True) -> str:
     """Links + joints of one SO-101 arm (suffix '' or '_2'), mounted with the base bottom at
     pan_axis_xyz[2] and the (vertical) pan axis at pan_axis_xyz[:2], arm forward = parent +x."""
     src = (OFFICIAL_DIR / "so101_new_calib.urdf").read_text()
@@ -63,7 +68,10 @@ def arm_xml(suffix: str, pan_axis_xyz, parent: str, t_fj_gl: np.ndarray, mesh_di
         if name not in LINKS:
             continue
         body = body.replace('filename="assets/', f'filename="{mesh_dir}/')
-        body = re.sub(r'<material name="([^"]+)"\s*/>', lambda mm: f'<material name="{materials.get(mm.group(1), mm.group(1))}"/>', body)
+        if sleeves and name in SLEEVE_LINKS:
+            body = re.sub(r'<material name="([^"]+)"\s*/>', f'<material name="sleeve"><color rgba="{SLEEVE_RGBA}"/></material>', body)
+        else:
+            body = re.sub(r'<material name="([^"]+)"\s*/>', lambda mm: f'<material name="{materials.get(mm.group(1), mm.group(1))}"/>', body)
         out.append(f'<link name="{LINKS[name]}{suffix}">{body}</link>')
     px, py, pz = pan_axis_xyz
     mount = _tf((px - PAN_AXIS_XY[0], py - PAN_AXIS_XY[1], pz - BASE_BOTTOM_Z), (0, 0, 0))

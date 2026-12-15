@@ -75,14 +75,29 @@ READY_RIGHT_BY_WORK_HEIGHT = {
 }
 
 
+# SO-101 arms (robot.ARMS == "so101", XLE_HW=xle040): joint zeros/directions follow so101_new_calib, and
+# the arm plane is offset 1.8 cm from the pan axis, so the two (identical) arms are not mirror images in
+# joint space: both solved with ArmIK.solve_grasp. TCP (0.32, -/+0.16) in the base frame, 12 cm above
+# the work surface, 50 deg approach (the pan axes sit at x = 0.156, so 0.24 is too close to reach).
+READY_SO101_BY_WORK_HEIGHT = {
+    0.74: dict(Rotation=0.079, Pitch=-1.134, Elbow=1.090, Wrist_Pitch=0.917, Wrist_Roll=-1.522,
+               Rotation_2=-0.224, Pitch_2=-1.134, Elbow_2=1.090, Wrist_Pitch_2=0.917, Wrist_Roll_2=-1.522),
+}
+
+
+def _nearest(table, work_height):
+    keys = [k for k in table if k is not None and abs(k - work_height) <= 0.015]
+    if not keys:
+        raise ValueError(f"no ready pose for work height {work_height} m (have {list(table)})")
+    return table[min(keys, key=lambda k: abs(k - work_height))]
+
+
 def ready_arms(work_height):
-    if work_height is None:
-        right = READY_RIGHT_BY_WORK_HEIGHT[None]
-    else:
-        keys = [k for k in READY_RIGHT_BY_WORK_HEIGHT if k is not None and abs(k - work_height) <= 0.015]
-        if not keys:
-            raise ValueError(f"no ready pose for work height {work_height} m (have {list(READY_RIGHT_BY_WORK_HEIGHT)})")
-        right = READY_RIGHT_BY_WORK_HEIGHT[min(keys, key=lambda k: abs(k - work_height))]
+    if _robot.ARMS == "so101":
+        if work_height is None:
+            raise ValueError("SO-101 arms (XLE_HW=xle040) need a work height (XLE_WORK_HEIGHT)")
+        return dict(_nearest(READY_SO101_BY_WORK_HEIGHT, work_height))
+    right = READY_RIGHT_BY_WORK_HEIGHT[None] if work_height is None else _nearest(READY_RIGHT_BY_WORK_HEIGHT, work_height)
     return {**right, **{f"{k}_2": (-v if k == "Rotation" else v) for k, v in right.items()}}
 
 CONTROL_FREQ = 30  # matches the LeRobot dataset fps

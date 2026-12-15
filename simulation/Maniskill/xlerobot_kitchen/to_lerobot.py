@@ -283,7 +283,14 @@ def main():
     sys.path.insert(0, str(HERE.parent))
     from xlerobot_kitchen import robot as _robot
 
-    render = dict(hw_profile=_robot.HW, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
+    from xlerobot_kitchen.kitchen_env import WORK_HEIGHT
+
+    # physics setup must match the collection: the robot is lifted for XLE_WORK_HEIGHT
+    bad = {e["meta"].get("work_height") for e in eps} - {WORK_HEIGHT}
+    if bad:
+        raise SystemExit(f"episodes were collected with work_height {bad}, this process has {WORK_HEIGHT} "
+                         "(set XLE_WORK_HEIGHT like for collect.py)")
+    render = dict(hw_profile=_robot.HW, work_height=WORK_HEIGHT, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
                   wrist_fovy_deg=_robot.XlerobotFront.WRIST_FOVY_DEG if _robot.HW == "v040" else None,
                   wrist_optical_centre_m=_robot.WRIST_LENS_FRONT if _robot.HW == "v040" else None)
     (out / ".progress").mkdir(parents=True, exist_ok=True)

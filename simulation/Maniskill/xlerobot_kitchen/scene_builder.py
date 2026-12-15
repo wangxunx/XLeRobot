@@ -133,4 +133,6 @@ class XLeRobotRoboCasaSceneBuilder(rc_sb.RoboCasaSceneBuilder):
                 dy = env._episode_rng.uniform(-jit_xy, jit_xy)
                 p[k, :2] += torch.as_tensor(dx * fwd + dy * left, dtype=p.dtype)
                 q[k] = torch.as_tensor(yaw_quat(yaw + env._episode_rng.uniform(-jit_yaw, jit_yaw)), dtype=q.dtype)
+                if env.work_height is not None:  # lift the robot so the counter is at work height for it
+                    p[k, 2] += self.counter_top_z[int(env_idx[k])] - env.work_height
             agent.robot.set_pose(Pose.create_from_pq(p=p, q=q))

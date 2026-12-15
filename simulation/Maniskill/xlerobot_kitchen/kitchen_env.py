@@ -6,6 +6,8 @@ Task envs in ``xlerobot_kitchen.tasks`` subclass ``XLeRobotKitchenEnv``.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import sapien
 import torch
@@ -56,6 +58,30 @@ ARM2 = ["Rotation_2", "Pitch_2", "Elbow_2", "Wrist_Pitch_2", "Wrist_Roll_2"]  # 
 _READY_RIGHT = dict(Rotation=0.114, Pitch=2.326, Elbow=1.070, Wrist_Pitch=1.779, Wrist_Roll=1.571)
 READY_ARMS = {**_READY_RIGHT, **{f"{k}_2": (-v if k == "Rotation" else v) for k, v in _READY_RIGHT.items()}}
 
+# Height of the work surface the robot is set up for. RoboCasa counters are 0.92 m; the real
+# robot works at a 0.73-0.75 m desk. With XLE_WORK_HEIGHT (or work_height=) the robot is lifted
+# by (counter top - work height), so robot <-> counter geometry (arm reach, head-camera view)
+# equals the real setup while the kitchens stay as they are. None = robot on the kitchen floor
+# (v1-v3 data). Ready poses keep the TCPs 12 cm above the work surface (same IK recipe).
+WORK_HEIGHT = float(os.environ["XLE_WORK_HEIGHT"]) if os.environ.get("XLE_WORK_HEIGHT") else None
+READY_RIGHT_BY_WORK_HEIGHT = {
+    None: _READY_RIGHT,
+    # 0.74 m desk: TCP (0.24, -0.16) in the base frame, 12 cm above the desk, 50 deg approach
+    # (30 deg is out of reach this low; ArmIK.solve_grasp, /tmp-free recipe in check_scene.py)
+    0.74: dict(Rotation=0.114, Pitch=3.104, Elbow=2.714, Wrist_Pitch=1.262, Wrist_Roll=1.571),
+}
+
+
+def ready_arms(work_height):
+    if work_height is None:
+        right = READY_RIGHT_BY_WORK_HEIGHT[None]
+    else:
+        keys = [k for k in READY_RIGHT_BY_WORK_HEIGHT if k is not None and abs(k - work_height) <= 0.015]
+        if not keys:
+            raise ValueError(f"no ready pose for work height {work_height} m (have {list(READY_RIGHT_BY_WORK_HEIGHT)})")
+        right = READY_RIGHT_BY_WORK_HEIGHT[min(keys, key=lambda k: abs(k - work_height))]
+    return {**right, **{f"{k}_2": (-v if k == "Rotation" else v) for k, v in right.items()}}
+
 CONTROL_FREQ = 30  # matches the LeRobot dataset fps
 SIM_FREQ = 120
 
@@ -82,11 +108,13 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
         *args,
         robot_uids=ROBOT_UID,
         robot_pose_jitter=(0.02, np.deg2rad(3.0)),
+        work_height=WORK_HEIGHT,
         along_counter_range=0.25,
         head_tilt=0.8,  # rad, positive looks down; 0.8 centres the reachable counter strip
         **kwargs,
     ):
         self.robot_pose_jitter = robot_pose_jitter
+        self.work_height = work_height
         self.head_tilt = head_tilt
         self._builder_kwargs = dict(along_counter_range=along_counter_range)
         kwargs.setdefault("layout_ids", -2)  # no islands / wall stacks: plain counters
@@ -210,7 +238,7 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
     def start_qpos(self) -> np.ndarray:
         q = np.array(self.agent.keyframes["rest"].qpos, dtype=np.float32).copy()
         if self.robot_uids == "xlerobot_front":
-            for name, v in READY_ARMS.items():
+            for name, v in ready_arms(self.work_height).items():
                 q[QIDX[name]] = v
             q[QIDX["Jaw"]] = q[QIDX["Jaw_2"]] = 0.0
         q[QIDX["head_tilt_joint"]] = self.head_tilt

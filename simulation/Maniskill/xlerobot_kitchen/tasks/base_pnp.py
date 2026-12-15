@@ -470,6 +470,6 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
         b = self.scene_builder
         return dict(
             instruction=self.instruction, arm=self.arm,
-            ref_fixture=b.robot_ref_fixtures[0].name, counter_top_z=b.counter_top_z[0],
+            ref_fixture=b.robot_ref_fixtures[0].name, counter_top_z=b.counter_top_z[0], work_height=self.work_height,
             objects={k: dict(category=o.category, model=o.model) for k, o in self.task_objs.items()},
         )

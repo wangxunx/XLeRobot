@@ -278,6 +278,20 @@ def main():
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     results = {}
+    # rendering profile: hardware look (XLE_HW, see robot.py) + camera sizes. Never resume a
+    # conversion that was started with a different profile (mixed looks in one dataset).
+    sys.path.insert(0, str(HERE.parent))
+    from xlerobot_kitchen import robot as _robot
+
+    render = dict(hw_profile=_robot.HW, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
+                  wrist_fovy_deg=_robot.XlerobotFront.WRIST_FOVY_DEG if _robot.HW == "v040" else None,
+                  wrist_optical_centre_m=_robot.WRIST_LENS_FRONT if _robot.HW == "v040" else None)
+    (out / ".progress").mkdir(parents=True, exist_ok=True)
+    prof = out / ".progress" / "render.json"
+    if prof.exists() and json.loads(prof.read_text()) != render:
+        raise SystemExit(f"{out} has a partial conversion with render profile {prof.read_text()}, now {render}: "
+                         "delete it or use the same XLE_HW / sizes")
+    prof.write_text(json.dumps(render))
     for f in (out / ".progress").glob("ep_*.json"):  # resume an interrupted conversion
         r = json.loads(f.read_text())
         results[r["episode_index"]] = r
@@ -379,6 +393,7 @@ def main():
     )
     (out / "meta").mkdir(parents=True, exist_ok=True)
     (out / "meta/info.json").write_text(json.dumps(info, indent=4))
+    (out / "meta/sim_render.json").write_text(json.dumps(render, indent=1))
     with open(out / "meta/tasks.jsonl", "w") as f:
         for t, i in task_index.items():
             f.write(json.dumps(dict(task_index=i, task=t)) + "\n")

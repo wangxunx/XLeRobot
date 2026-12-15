@@ -6,8 +6,9 @@ W=/home/xunwang2/project/xle_pi05
 CK=$W/checkpoints/train/pi05_xlerobot_kitchen/${EXP:?}/${STEP:?}
 until [ -f $CK/model.safetensors ] && [ -d $CK/assets ]; do sleep 120; done
 sleep 60  # let the save finish
-echo "=== $(date) evaluating $CK on HIP ${GPU:=4}"
-CKPT=$CK GPU=$GPU PORT=${PORT:=8010} $W/serve.sh > $W/serve_$STEP.log 2>&1 &
+GPU=${GPU:-4}; PORT=${PORT:-8010}
+echo "=== $(date) evaluating $CK on HIP $GPU"
+CKPT=$CK GPU=$GPU PORT=$PORT $W/serve.sh > $W/serve_$STEP.log 2>&1 &
 SERVER=$!
 until grep -q "server listening" $W/serve_$STEP.log; do sleep 5; done
 /home/xunwang2/project/xle_kitchen_env/venv/bin/python -u \

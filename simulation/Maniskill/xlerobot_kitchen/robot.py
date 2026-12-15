@@ -13,6 +13,7 @@ ManiSkill only picks up an SRDF with the same basename.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -35,15 +36,48 @@ HERE = Path(__file__).resolve().parent
 #            meshes from hardware/step/XLeRobot_040, scripts/build_gripper_v040.py; collision
 #            shapes stay the SO-101 jaws) and the wrist camera where the official Hex-Nut 32x32
 #            mount puts it (TheRobotStudio SO-ARM100 so101_new_calib_camera.urdf)
+#   xle040 - the real XLeRobot 0.4.0: v040 gripper + camera AND official SO-101 arms (the stock
+#            asset's arms are SO-100 geometry; see so101_arms.py), camera FOVs from the real cameras
 HW = os.environ.get("XLE_HW", "legacy")
-GRIPPER = {"legacy": "so101", "v040": "v040"}[HW]
+GRIPPER = {"legacy": "so101", "v040": "v040", "xle040": "v040"}[HW]
+ARMS = {"legacy": "so100", "v040": "so100", "xle040": "so101"}[HW]
+V040_LOOK = HW in ("v040", "xle040")  # fin-ray gripper + official wrist camera
 GRIPPER_VISUALS = {
     "so101": {},
     "v040": {"meshes/Fixed_Jaw.stl": "meshes_v040/fixed_jaw_v040.stl",
              "meshes/Moving_Jaw.stl": "meshes_v040/moving_jaw_v040.stl"},
 }
 
+def _tf(xyz, rpy) -> np.ndarray:
+    """URDF origin (fixed-axis roll/pitch/yaw) -> 4x4."""
+    from transforms3d.euler import euler2mat
+
+    t = np.eye(4)
+    t[:3, :3] = euler2mat(*rpy, "sxyz")
+    t[:3, 3] = xyz
+    return t
+
+
+# Official SO-101 wrist camera (TheRobotStudio/SO-ARM100, Simulation/SO101/so101_new_calib_camera.urdf):
+# gripper_link -> wrist_camera_mount_link -> wrist_camera_link (OpenCV axes: x right, y down,
+# z = optical axis). Our Fixed_Jaw is the same CAD as their gripper_link up to an axis swap
+# (ICP of wrist_roll_follower + sts3215 onto Fixed_Jaw + motor: 0.6 mm median residual).
+T_FIXEDJAW_GRIPPERLINK = np.array([[-1.0, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]])
+T_GRIPPERLINK_MOUNT = _tf((-0.0150, 0.0240, -0.0315), (-1.5708, -0.0008, -1.5708))
+# m along the optical axis from the camera board: the lens barrel of wrist_camera_so101_v1.stl
+# ends at 26 mm and blocks the view below ~15 mm; 18 mm puts the finger roots at the image
+# bottom as on the real robot. To be refined by fitting the finger outlines in real images.
+WRIST_LENS_FRONT = 0.018
+T_MOUNT_CAMERA = _tf((-0.04941, -0.03813, 0.0175), (0.0, -1.5708, -2.0076))
+
+
 # fixed-joint origins (xyz, base_link frame). Defaults = xlerobot_front.urdf in this repo.
+# SO-101 arms (xle040): (x, y) of the vertical shoulder-pan axis and z of the arm-base bottom in the
+# robot base_link frame. z = measured mounting surface (0.765 m above the floor); x, y = the stock
+# asset's pan axis until measured on the robot.
+SO101_PAN_AXES = {"": (0.1102, -0.133, 0.765), "_2": (0.1102, 0.133, 0.765)}
+if os.environ.get("XLE_SO101_PAN_AXES"):  # experiments / calibration: {"": [x, y, z], "_2": [x, y, z]}
+    SO101_PAN_AXES = {k: tuple(v) for k, v in json.loads(os.environ["XLE_SO101_PAN_AXES"]).items()}
 ARM_MOUNT = {
     "arm_base_joint": (0.065, -0.133, 0.760),  # right arm (arm1)
     "arm_base_joint_2": (0.065, 0.133, 0.760),  # left arm (arm2)
@@ -51,8 +85,9 @@ ARM_MOUNT = {
 }
 
 
-def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripper: str = GRIPPER) -> str:
-    out_dir = out_dir or (GEN_DIR if gripper == "so101" else GEN_DIR.with_name(f"xlerobot_front_{gripper}"))
+def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripper: str = GRIPPER,
+                     arms: str = ARMS, profile: str = HW) -> str:
+    out_dir = out_dir or (GEN_DIR if profile == "legacy" else GEN_DIR.with_name(f"xlerobot_front_{profile}"))
     src = (STOCK_DIR / "xlerobot.urdf").read_text()
     for old, new in GRIPPER_VISUALS[gripper].items():
         assert src.count(f'filename="{old}"') == 2, old  # one per arm
@@ -73,13 +108,18 @@ def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripp
         pat = re.compile(rf'(<joint name="{joint}"[^>]*>\s*<origin [^>]*?xyz=")([^"]*)(")', re.S)
         src, n = pat.subn(lambda m: m.group(1) + " ".join(f"{v:g}" for v in xyz) + m.group(3), src)
         assert n == 1, f"joint {joint} not found in stock xlerobot.urdf"
+    if arms == "so101":
+        from .so101_arms import replace_arms
+
+        src = replace_arms(src, SO101_PAN_AXES, T_FIXEDJAW_GRIPPERLINK, materials={"3d_printed": "white", "sts3215": "motor"})
     out_dir.mkdir(parents=True, exist_ok=True)
     urdf = out_dir / "xlerobot_front.urdf"
     # many worker processes import this concurrently: write atomically and only on change,
     # otherwise a process can parse a half-written file
     _atomic_write(urdf, src)
     _atomic_write(out_dir / "xlerobot_front.srdf", (STOCK_DIR / "xlerobot.srdf").read_text())
-    for link, target in (("meshes", STOCK_DIR / "meshes"), ("meshes_v040", HERE / "assets/gripper_v040")):
+    for link, target in (("meshes", STOCK_DIR / "meshes"), ("meshes_v040", HERE / "assets/gripper_v040"),
+                         ("meshes_so101", HERE / "assets/so101_official")):
         if not (out_dir / link).exists():
             try:
                 os.symlink(target, out_dir / link)
@@ -112,50 +152,30 @@ class XlerobotFront(Xlerobot):
 
     # v040: vertical FOV of the DH-200W-X1 module at 640x480 (spec D93/H84/V57 deg for 16:9; the
     # 4:3 modes crop the sides, so V stays 57 deg). Replace with the checkerboard calibration.
-    WRIST_FOVY_DEG = 57.0
+    # xle040: all three real cameras are the same module; checkerboard captures of the real robot
+    # (xle_sim_compare, 2026-12-15): head f = 337 px, left wrist f = 333 px at 640x480 -> vertical
+    # FOV 70.9 / 71.6 deg (horizontal ~87 deg); the spec sheet's 57 deg was wrong.
+    WRIST_FOVY_DEG = {"v040": 57.0, "xle040": 71.6}.get(HW, 57.0)
     # v040 head camera: vertical FOV from one checkerboard image of the real head camera
     # (f ~ 350 px at 640x480). Stock ManiSkill value is 1.6 rad = 92 deg.
-    HEAD_FOVY_DEG = 69.0
+    HEAD_FOVY_DEG = {"v040": 69.0, "xle040": 70.9}.get(HW, 69.0)
 
     @property
     def _sensor_configs(self):
         cfgs = super()._sensor_configs
         h = np.radians(self.WRIST_CAMERA_ROLL_DEG) / 2
         for c in cfgs:
-            if c.uid == "fetch_head" and HW == "v040":
+            if c.uid == "fetch_head" and V040_LOOK:
                 c.fov = np.radians(self.HEAD_FOVY_DEG)
             if c.uid not in self.WRIST_CAMERAS:
                 continue
-            if HW == "v040":
+            if V040_LOOK:
                 c.entity_uid = {"fetch_right_arm_camera": "Fixed_Jaw", "fetch_left_arm_camera": "Fixed_Jaw_2"}[c.uid]
                 c.pose = Pose.create_from_pq(*official_wrist_camera_pose())
                 c.fov = np.radians(self.WRIST_FOVY_DEG)
             else:
                 c.pose = Pose.create_from_pq([0.0, 0.0, 0.0], [np.cos(h), np.sin(h), 0.0, 0.0])
         return cfgs
-
-
-def _tf(xyz, rpy) -> np.ndarray:
-    """URDF origin (fixed-axis roll/pitch/yaw) -> 4x4."""
-    from transforms3d.euler import euler2mat
-
-    t = np.eye(4)
-    t[:3, :3] = euler2mat(*rpy, "sxyz")
-    t[:3, 3] = xyz
-    return t
-
-
-# Official SO-101 wrist camera (TheRobotStudio/SO-ARM100, Simulation/SO101/so101_new_calib_camera.urdf):
-# gripper_link -> wrist_camera_mount_link -> wrist_camera_link (OpenCV axes: x right, y down,
-# z = optical axis). Our Fixed_Jaw is the same CAD as their gripper_link up to an axis swap
-# (ICP of wrist_roll_follower + sts3215 onto Fixed_Jaw + motor: 0.6 mm median residual).
-T_FIXEDJAW_GRIPPERLINK = np.array([[-1.0, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]])
-T_GRIPPERLINK_MOUNT = _tf((-0.0150, 0.0240, -0.0315), (-1.5708, -0.0008, -1.5708))
-# m along the optical axis from the camera board: the lens barrel of wrist_camera_so101_v1.stl
-# ends at 26 mm and blocks the view below ~15 mm; 18 mm puts the finger roots at the image
-# bottom as on the real robot. To be refined by fitting the finger outlines in real images.
-WRIST_LENS_FRONT = 0.018
-T_MOUNT_CAMERA = _tf((-0.04941, -0.03813, 0.0175), (0.0, -1.5708, -2.0076))
 
 
 def official_wrist_camera_pose():

@@ -128,6 +128,7 @@ def main():
     ap.add_argument("--params", default=None, help="json with zero/head/fov overrides")
     args = ap.parse_args()
     from PIL import Image, ImageDraw
+    from xlerobot_kitchen import robot as _robot
     from xlerobot_kitchen.kitchen_env import QPOS_NAMES
     from xlerobot_kitchen.to_lerobot import pick_render_devices
 
@@ -137,14 +138,20 @@ def main():
     caps = {p: json.loads((root / "poses" / p / "joints.json").read_text()) for p in poses}
     prm = json.loads(Path(args.params).read_text()) if args.params else {}
     zero = default_zero(caps[poses[0]])
+    if prm.get("mapping") == "midrange":  # so101_new_calib: zero = LeRobot calibration mid-range
+        dirs = prm.get("dirs", {})
+        for k, v in caps[poses[0]]["joints"].items():
+            if "_arm_" in k and not k.endswith("gripper"):
+                lo, hi = v["calib_range"]
+                zero[k] = ((lo + hi) / 2, dirs.get(k.split("_arm_")[1], 1))
     zero.update({k: tuple(v) for k, v in prm.get("zero", {}).items()})
     closed = prm.get("jaw_closed_raw", {"right": 1769, "left": 2076})
     head = dict(pan_zero_raw=2033, pan_dir=-1, tilt_deg=scene["head_camera"]["pose_estimate"]["pitch_down_deg"])
     head.update(prm.get("head", {}))
     hfx = scene["head_camera"]["intrinsics_estimate"]["fy"]
     fovs = {"fetch_head": 2 * np.arctan(240 / hfx),
-            "fetch_left_arm_camera": np.radians(prm.get("wrist_vfov_deg", 57.0)),
-            "fetch_right_arm_camera": np.radians(prm.get("wrist_vfov_deg", 57.0))}
+            "fetch_left_arm_camera": np.radians(prm.get("wrist_vfov_deg", _robot.XlerobotFront.WRIST_FOVY_DEG)),
+            "fetch_right_arm_camera": np.radians(prm.get("wrist_vfov_deg", _robot.XlerobotFront.WRIST_FOVY_DEG))}
     sizes = {c: (640, 480) for c in fovs}
     scene["black_parity"] = prm.get("black_parity", 0)
     env = build_env(scene, sizes, fovs, pick_render_devices(1)[0])

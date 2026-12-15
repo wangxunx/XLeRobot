@@ -25,6 +25,23 @@ from mani_skill.utils.structs.pose import Pose
 
 STOCK_DIR = Path(ASSET_DIR) / "robots/xlerobot"
 GEN_DIR = Path(ASSET_DIR) / "robots/xlerobot_front"
+HERE = Path(__file__).resolve().parent
+
+# Hardware profile, chosen per process with XLE_HW (each profile gets its own generated URDF
+# directory, so processes with different profiles never overwrite each other's files):
+#   legacy - stock SO-101 rigid jaws; wrist camera = stock URDF camera link, rolled upright
+#            (what the v1-v3 datasets were rendered with)
+#   v040   - XLeRobot 0.4.0: printed gripper with soft fin-ray fingers on both jaws (visual
+#            meshes from hardware/step/XLeRobot_040, scripts/build_gripper_v040.py; collision
+#            shapes stay the SO-101 jaws) and the wrist camera where the official Hex-Nut 32x32
+#            mount puts it (TheRobotStudio SO-ARM100 so101_new_calib_camera.urdf)
+HW = os.environ.get("XLE_HW", "legacy")
+GRIPPER = {"legacy": "so101", "v040": "v040"}[HW]
+GRIPPER_VISUALS = {
+    "so101": {},
+    "v040": {"meshes/Fixed_Jaw.stl": "meshes_v040/fixed_jaw_v040.stl",
+             "meshes/Moving_Jaw.stl": "meshes_v040/moving_jaw_v040.stl"},
+}
 
 # fixed-joint origins (xyz, base_link frame). Defaults = xlerobot_front.urdf in this repo.
 ARM_MOUNT = {
@@ -34,8 +51,24 @@ ARM_MOUNT = {
 }
 
 
-def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path = GEN_DIR) -> str:
+def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripper: str = GRIPPER) -> str:
+    out_dir = out_dir or (GEN_DIR if gripper == "so101" else GEN_DIR.with_name(f"xlerobot_front_{gripper}"))
     src = (STOCK_DIR / "xlerobot.urdf").read_text()
+    for old, new in GRIPPER_VISUALS[gripper].items():
+        assert src.count(f'filename="{old}"') == 2, old  # one per arm
+        src = src.replace(f'filename="{old}"', f'filename="{new}"')
+    if gripper == "v040":
+        # wrist camera: drop the stock camera-link visuals (they sit in front of the official
+        # camera position) and add the official Hex-Nut mount + camera body to each Fixed_Jaw
+        for cam in ("Right_Arm_Camera", "Left_Arm_Camera"):
+            src, n = re.subn(rf'(<link name="{cam}">).*?(</link>)', r"\1\2", src, flags=re.S)
+            assert n == 1, cam
+        for jaw in ("Fixed_Jaw", "Fixed_Jaw_2"):
+            vis = ('<visual name="wrist_camera_v040"><origin xyz="0 0 0" rpy="0 0 0"/><geometry>'
+                   '<mesh filename="meshes_v040/wrist_camera_v040.stl"/></geometry>'
+                   '<material name="motor"></material></visual>')
+            src, n = re.subn(rf'(<link name="{jaw}">.*?)(</link>)', lambda m: m.group(1) + vis + m.group(2), src, count=1, flags=re.S)
+            assert n == 1, jaw
     for joint, xyz in mount.items():
         pat = re.compile(rf'(<joint name="{joint}"[^>]*>\s*<origin [^>]*?xyz=")([^"]*)(")', re.S)
         src, n = pat.subn(lambda m: m.group(1) + " ".join(f"{v:g}" for v in xyz) + m.group(3), src)
@@ -46,12 +79,12 @@ def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path = GEN_DIR) -> str:
     # otherwise a process can parse a half-written file
     _atomic_write(urdf, src)
     _atomic_write(out_dir / "xlerobot_front.srdf", (STOCK_DIR / "xlerobot.srdf").read_text())
-    meshes = out_dir / "meshes"
-    if not meshes.exists():
-        try:
-            os.symlink(STOCK_DIR / "meshes", meshes)
-        except FileExistsError:
-            pass
+    for link, target in (("meshes", STOCK_DIR / "meshes"), ("meshes_v040", HERE / "assets/gripper_v040")):
+        if not (out_dir / link).exists():
+            try:
+                os.symlink(target, out_dir / link)
+            except FileExistsError:
+                pass
     return str(urdf)
 
 
@@ -68,6 +101,7 @@ class XlerobotFront(Xlerobot):
     uid = "xlerobot_front"
     urdf_path = build_front_urdf() if (STOCK_DIR / "xlerobot.urdf").exists() else ""
 
+    # ---- wrist cameras ------------------------------------------------------------------
     # The stock URDF mounts the wrist cameras with image-up along the jaw opening direction, so
     # with the jaws opening sideways (camera on top, wrist roll +90 deg: the pose used for every
     # grasp) the image is rotated 90 deg. The real XLeRobot wrist cameras show that pose upright
@@ -76,11 +110,56 @@ class XlerobotFront(Xlerobot):
     WRIST_CAMERAS = ("fetch_right_arm_camera", "fetch_left_arm_camera")
     WRIST_CAMERA_ROLL_DEG = -90.0
 
+    # v040: vertical FOV of the DH-200W-X1 module at 640x480 (spec D93/H84/V57 deg for 16:9; the
+    # 4:3 modes crop the sides, so V stays 57 deg). Replace with the checkerboard calibration.
+    WRIST_FOVY_DEG = 57.0
+
     @property
     def _sensor_configs(self):
         cfgs = super()._sensor_configs
         h = np.radians(self.WRIST_CAMERA_ROLL_DEG) / 2
         for c in cfgs:
-            if c.uid in self.WRIST_CAMERAS:
+            if c.uid not in self.WRIST_CAMERAS:
+                continue
+            if HW == "v040":
+                c.entity_uid = {"fetch_right_arm_camera": "Fixed_Jaw", "fetch_left_arm_camera": "Fixed_Jaw_2"}[c.uid]
+                c.pose = Pose.create_from_pq(*official_wrist_camera_pose())
+                c.fov = np.radians(self.WRIST_FOVY_DEG)
+            else:
                 c.pose = Pose.create_from_pq([0.0, 0.0, 0.0], [np.cos(h), np.sin(h), 0.0, 0.0])
         return cfgs
+
+
+def _tf(xyz, rpy) -> np.ndarray:
+    """URDF origin (fixed-axis roll/pitch/yaw) -> 4x4."""
+    from transforms3d.euler import euler2mat
+
+    t = np.eye(4)
+    t[:3, :3] = euler2mat(*rpy, "sxyz")
+    t[:3, 3] = xyz
+    return t
+
+
+# Official SO-101 wrist camera (TheRobotStudio/SO-ARM100, Simulation/SO101/so101_new_calib_camera.urdf):
+# gripper_link -> wrist_camera_mount_link -> wrist_camera_link (OpenCV axes: x right, y down,
+# z = optical axis). Our Fixed_Jaw is the same CAD as their gripper_link up to an axis swap
+# (ICP of wrist_roll_follower + sts3215 onto Fixed_Jaw + motor: 0.6 mm median residual).
+T_FIXEDJAW_GRIPPERLINK = np.array([[-1.0, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]])
+T_GRIPPERLINK_MOUNT = _tf((-0.0150, 0.0240, -0.0315), (-1.5708, -0.0008, -1.5708))
+# m along the optical axis from the camera board: the lens barrel of wrist_camera_so101_v1.stl
+# ends at 26 mm and blocks the view below ~15 mm; 18 mm puts the finger roots at the image
+# bottom as on the real robot. To be refined by fitting the finger outlines in real images.
+WRIST_LENS_FRONT = 0.018
+T_MOUNT_CAMERA = _tf((-0.04941, -0.03813, 0.0175), (0.0, -1.5708, -2.0076))
+
+
+def official_wrist_camera_pose():
+    """(position, quaternion wxyz) of the wrist camera in the Fixed_Jaw frame, SAPIEN camera axes
+    (x forward, y left, z up). Same pose for both arms (identical arm copies)."""
+    from transforms3d.quaternions import mat2quat
+
+    t = T_FIXEDJAW_GRIPPERLINK @ T_GRIPPERLINK_MOUNT @ T_MOUNT_CAMERA
+    t[:3, 3] += WRIST_LENS_FRONT * t[:3, 2]  # render from the lens front, not inside the camera body
+    r_cv = t[:3, :3]
+    r_sapien = np.stack([r_cv[:, 2], -r_cv[:, 0], -r_cv[:, 1]], axis=1)
+    return t[:3, 3].tolist(), mat2quat(r_sapien).tolist()

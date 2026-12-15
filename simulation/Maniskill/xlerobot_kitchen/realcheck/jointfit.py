@@ -47,10 +47,20 @@ def fk_cam(side, raw, offs, base_d):
     for i, j in enumerate(J): q[ik.qidx[i]] = D[j] * (raw[f"{side}_arm_{j}"]["raw"] - offs[i]) * TICK
     ik.pm.compute_forward_kinematics(q); fj = ik.pm.get_link_pose(ik.link_idx)
     T = np.eye(4); T[:3, :3] = Rot.from_quat(np.r_[fj.q[1:], fj.q[0]]).as_matrix(); T[:3, 3] = fj.p
-    T = T @ T_FJ_CAM; T[:3, 3] += base_d; return T
+    T = T @ CAMCORR @ T_FJ_CAM; T[:3, 3] += base_d; return T
 INDEP = bool(os.environ.get("INDEP_BASE"))
+FIXY = os.environ.get("FIX_Y")      # pan-axis |y| measured (m): base y fixed, x shared & free
+CAMC = bool(os.environ.get("CAM_CORR"))  # small wrist-camera pose correction in the Fixed_Jaw frame (shared)
+SIM_Y = 0.133 if not os.environ.get("XLE_SO101_PAN_AXES") else abs(json.loads(os.environ["XLE_SO101_PAN_AXES"])[""][1])
+CAMCORR = np.eye(4)
 def unpack(x):
+    global CAMCORR
     offs = {"right": x[0:5], "left": x[5:10]}
+    if FIXY:
+        dy = float(FIXY) - SIM_Y
+        if CAMC:
+            c = x[11:17]; CAMCORR = np.eye(4); CAMCORR[:3, :3] = Rot.from_rotvec(c[3:]).as_matrix(); CAMCORR[:3, 3] = c[:3]
+        return offs, {"right": np.array([x[10], -dy, 0.0]), "left": np.array([x[10], dy, 0.0])}
     if INDEP:
         return offs, {"right": np.array(x[10:13]), "left": np.array(x[13:16])}
     dx, dy, dz = x[10:13]
@@ -60,8 +70,12 @@ def resid(x, w=0.3):
     for pose, side, Tobs in obs:
         Tc = fk_cam(side, caps[pose]["joints"], offs[side], bd[side])
         r += list(Tc[:3, 3] - Tobs[:3, 3]); r += list(w * Rot.from_matrix(Tc[:3, :3].T @ Tobs[:3, :3]).as_rotvec())
-    for k in range(10, len(x), 3):
-        r += list(np.array([0.02, 0.02, 2.0]) * x[k:k + 3])  # base offsets small; height measured
+    if FIXY:
+        r += [0.02 * x[10]]
+        if CAMC: r += list(np.r_[0.3 * x[11:14], 0.03 * x[14:17]])  # camera correction: weak prior (m, rad)
+    else:
+        for k in range(10, len(x), 3):
+            r += list(np.array([0.02, 0.02, 2.0]) * x[k:k + 3])  # base offsets small; height measured
     return np.array(r)
 best = None
 if os.environ.get("SEED_MID"):
@@ -71,7 +85,7 @@ else:
     seeds = [np.r_[[init["pose1_reach_open/right_wrist"]["offsets"][j] for j in J], [init["pose2_reach_closed/left_wrist"]["offsets"][j] for j in J], 0, 0, 0]]
 rng = np.random.default_rng(1)
 for k in range(int(os.environ.get("NSEED", "40"))):
-    s0 = np.r_[seeds[0], [0, 0, 0]] if INDEP else seeds[0]
+    s0 = np.r_[seeds[0][:10], [0.0] * (7 if CAMC else 1)] if FIXY else (np.r_[seeds[0], [0, 0, 0]] if INDEP else seeds[0])
     nb = len(s0) - 10
     x0 = s0.copy() if k == 0 else s0 + np.r_[rng.normal(0, 250, 10), rng.normal(0, 0.02, nb)]
     r = least_squares(resid, x0, x_scale=np.r_[[200] * 10, [0.02] * nb])
@@ -80,6 +94,7 @@ offs, bd = unpack(best.x)
 print("fitted zero offsets (raw ticks):")
 for side in ("right", "left"): print(f"  {side}:", {j: int(round(v)) for j, v in zip(J, offs[side])})
 print("arm base shift vs sim (m):", "right", np.round(bd["right"], 3), "left", np.round(bd["left"], 3))
+if CAMC: print("camera correction in Fixed_Jaw: t (mm)", np.round(best.x[11:14] * 1000, 1), "rot (deg)", np.round(np.degrees(best.x[14:17]), 1))
 for pose, side, Tobs in obs:
     Tc = fk_cam(side, caps[pose]["joints"], offs[side], bd[side])
     print(f"  {pose:24s} {side:5s}: pos err {np.linalg.norm(Tc[:3,3]-Tobs[:3,3])*1000:5.1f} mm, rot err {np.degrees(np.linalg.norm(Rot.from_matrix(Tc[:3,:3].T@Tobs[:3,:3]).as_rotvec())):4.1f} deg")

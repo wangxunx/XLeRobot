@@ -73,9 +73,10 @@ T_MOUNT_CAMERA = _tf((-0.04941, -0.03813, 0.0175), (0.0, -1.5708, -2.0076))
 
 # fixed-joint origins (xyz, base_link frame). Defaults = xlerobot_front.urdf in this repo.
 # SO-101 arms (xle040): (x, y) of the vertical shoulder-pan axis and z of the arm-base bottom in the
-# robot base_link frame. z = measured mounting surface (0.765 m above the floor); x, y = the stock
-# asset's pan axis until measured on the robot.
-SO101_PAN_AXES = {"": (0.1102, -0.133, 0.765), "_2": (0.1102, 0.133, 0.765)}
+# robot base_link frame. Measured on the robot: mounting surface 0.765 m above the floor, pan axes
+# 27 cm apart (y = +-0.135; hardware/step/XLeRobot_040 octagon mounts: +-0.1365). x = the stock
+# asset's value until the fore-aft distance is measured.
+SO101_PAN_AXES = {"": (0.1102, -0.135, 0.765), "_2": (0.1102, 0.135, 0.765)}
 if os.environ.get("XLE_SO101_PAN_AXES"):  # experiments / calibration: {"": [x, y, z], "_2": [x, y, z]}
     SO101_PAN_AXES = {k: tuple(v) for k, v in json.loads(os.environ["XLE_SO101_PAN_AXES"]).items()}
 ARM_MOUNT = {

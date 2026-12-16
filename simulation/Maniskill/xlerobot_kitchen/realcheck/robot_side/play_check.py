@@ -18,7 +18,14 @@ steady gives the camera pose relative to the board (PnP, ~0.05 deg / ~0.3 mm noi
 
   conda activate lerobot; cd ~/project/xle_sim_compare
   python play_check.py --arm left            # opens a window on the robot desktop (not over SSH)
-Keys: 1-5 sweep a joint | r reset the push statistics | q / ESC quit (asks before releasing torque).
+3. Hand-eye capture (plan B, --session NAME): t toggles the arm torque (support the arm before
+   releasing it), pose the arm by hand, t again to lock it, take the hand off, wait for STEADY, press c.
+   c records ~0.6 s of steady frames and saves only if the encoders did not change, the camera pose
+   spread is < 0.15 deg / 0.5 mm, >= 12 corners and PnP error < 1 px. The window shows the joint ranges
+   covered so far (green when enough). Saved to handeye/<session>/<arm>_NN/{wrist.png,capture.json}.
+
+Keys: 1-5 sweep a joint | t torque on/off | c capture (with --session) | r reset push statistics |
+      q / ESC quit (asks before releasing torque).
 Before a sweep: camera ~20-35 cm above the board, board fully visible, nothing within ~5 cm of the arm.
 Log (every steady sample + sweep results): play_logs/<arm>_<time>.jsonl
 """
@@ -115,6 +122,7 @@ def main():
     ap.add_argument("--arm", choices=["left", "right"], required=True)
     ap.add_argument("--amp", type=float, default=8.0, help="sweep amplitude, deg (max 15)")
     ap.add_argument("--intrinsics", default=str(ROOT / "intrinsics.json"))
+    ap.add_argument("--session", default=None, help="hand-eye capture session name (enables the c key)")
     a = ap.parse_args()
     amp = min(abs(a.amp), 15.0)
     side = a.arm
@@ -127,6 +135,14 @@ def main():
     bus = cp.make_bus(side, calib)
     bus.connect()
     motors = [f"{side}_arm_{j}" for j in JOINTS]
+    grip = f"{side}_arm_gripper"
+    cap_dir = ROOT / "handeye" / a.session if a.session else None
+    captured = []  # enc arrays of this arm's captures in the session (coverage display)
+    if cap_dir:
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        for f in sorted(cap_dir.glob(f"{side}_*/capture.json")):
+            captured.append(np.array(json.loads(f.read_text())["enc_raw"], dtype=float))
+        print(f"hand-eye session {cap_dir} ({len(captured)} {side} captures so far)")
     lim = {m: (calib[m]["range_min"] + 60, calib[m]["range_max"] - 60) for m in motors}
     cam = Camera(cp.CAMERAS[cam_name])
     cam.start()
@@ -154,6 +170,10 @@ def main():
     sweep = None                    # dict(j, stops, k, phase, t0, start_goal, target, meas)
     results = []
     last_steady_t = 0.0
+    torque_on = True
+    capture = None                  # dict(t0, got=[...]) while recording a capture
+    cap_msg = ""
+    grip_raw = float("nan")
 
     def start_sweep(j):
         m = motors[j]
@@ -170,7 +190,8 @@ def main():
         cv2.namedWindow("play_check", cv2.WINDOW_NORMAL)
         while True:
             now = time.time()
-            enc_d = bus.sync_read("Present_Position", motors, normalize=False)
+            enc_d = bus.sync_read("Present_Position", motors + [grip], normalize=False)
+            grip_raw = float(enc_d[grip])
             enc = np.array([enc_d[m] for m in motors], dtype=float)
             enc_hist.append((now, enc))
             while enc_hist and enc_hist[0][0] < now - 2.0:
@@ -232,15 +253,33 @@ def main():
                     samples.pop(0)
                 if sweep is not None and sweep["phase"] == "measure":
                     sweep["meas"][sweep["k"]].append(s)
+                if capture is not None:
+                    capture["got"].append(dict(s=s, frame=frame.copy(), det=det, est=est, grip=grip_raw, t_frame=t_f))
                 wlog(dict(type="steady", t=now, enc=enc.astype(int).tolist(), rvec=est["rvec"], tvec=est["tvec"],
                           n=est["n"], err_px=round(est["err"], 3), sweep=None if sweep is None else [sweep["m"], sweep["k"]]))
+
+            # capture evaluation
+            if capture is not None:
+                got = capture["got"]
+                if len(got) >= 4 and now - capture["t0"] > 0.6:
+                    cap_msg = save_capture(cap_dir, side, got, captured, goal, motors, a.intrinsics, wlog)
+                    capture = None
+                elif now - capture["t0"] > 3.0:
+                    cap_msg = "capture FAILED: not steady / board not seen well (hands off? >= 12 corners?)"
+                    print("  " + cap_msg)
+                    capture = None
 
             # display
             vis = frame.copy()
             if det is not None:
                 for (x, y) in det["corners_px"]:
                     cv2.circle(vis, (int(x), int(y)), 3, (0, 0, 255), -1)
-            lines = [f"{side} arm  corners {0 if det is None else len(det['ids'])}  {'STEADY' if steady else 'moving'}"
+            lines = [("TORQUE ON" if torque_on else "TORQUE OFF (arm free)") + f"  gripper raw {grip_raw:.0f}"]
+            if cap_dir:
+                lines.append(f"captures {len(captured)}  " + coverage_text(captured))
+                if cap_msg:
+                    lines.append(cap_msg[:90])
+            lines += [f"{side} arm  corners {0 if det is None else len(det['ids'])}  {'STEADY' if steady else 'moving'}"
                      + (f"  pnp {est['err']:.2f}px" if est else "")]
             if ref is not None and est is not None:
                 dj = (enc - ref["enc"]) * DEG
@@ -252,7 +291,7 @@ def main():
                 lines.append(f"SWEEP {sweep['m']} stop {sweep['k'] + 1}/5 {sweep['phase']}")
             for r in results[-2:]:
                 lines.append(f"{r['joint'][:13]}: scale {r['scale_diff_deg']:+.2f}  return {r['return_cam_deg']:.2f} deg  {'OK' if r['ok'] else 'FAIL'}")
-            lines.append("keys: 1-5 sweep pan/lift/elbow/wflex/roll | r reset | q quit")
+            lines.append("keys: 1-5 sweep | t torque | c capture | r reset | q quit")
             for i, s_ in enumerate(lines):
                 c_ = col if s_.startswith("PLAY") else (0, 255, 255)
                 cv2.putText(vis, s_, (8, 20 + 20 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
@@ -261,11 +300,36 @@ def main():
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
+            if key == ord("t") and sweep is None and capture is None:
+                if torque_on:
+                    bus.disable_torque(motors)
+                    torque_on = False
+                    print("  torque OFF - the arm is free")
+                else:
+                    pos = bus.sync_read("Present_Position", motors, normalize=False)
+                    goal = {m: int(v) for m, v in pos.items()}
+                    bus.sync_write("Goal_Position", goal, normalize=False)
+                    bus.enable_torque(motors)
+                    home = dict(goal)
+                    torque_on = True
+                    ref = None
+                    print(f"  torque ON, locked at {[goal[m] for m in motors]}")
+                wlog(dict(type="torque", on=torque_on, t=now, goal=goal))
+            if key == ord("c"):
+                if not cap_dir:
+                    cap_msg = "start with --session NAME to capture"
+                elif not torque_on:
+                    cap_msg = "lock the arm first (t), take the hand off, then c"
+                elif sweep is not None or capture is not None:
+                    pass
+                else:
+                    capture = dict(t0=now, got=[])
+                    cap_msg = "capturing... keep still"
             if key == ord("r"):
                 samples.clear(); ref = None
                 play.update(rot=0.0, trans=0.0, pairs=0, rot_pair=None)
                 print("  push statistics reset")
-            if sweep is None and ord("1") <= key <= ord("5"):
+            if sweep is None and capture is None and torque_on and ord("1") <= key <= ord("5"):
                 if goal != home:
                     goal = dict(home)
                     bus.sync_write("Goal_Position", goal, normalize=False)
@@ -280,18 +344,75 @@ def main():
             print_result(r)
         cam.running = False
         cv2.destroyAllWindows()
-        try:
-            ans = input("\nsupport the arm, then Enter = release torque, 'k' + Enter = keep torque on and exit: ")
-        except (EOFError, KeyboardInterrupt):
-            ans = ""
-        if ans.strip().lower() != "k":
-            bus.disable_torque(motors)
+        ans = ""
+        if torque_on:
+            try:
+                ans = input("\nsupport the arm, then Enter = release torque, 'k' + Enter = keep torque on and exit: ")
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans.strip().lower() != "k":
+                bus.disable_torque(motors)
         try:
             bus.disconnect(disable_torque=False)
         except TypeError:
             bus._close()
         log.close()
-        print("torque", "kept ON" if ans.strip().lower() == "k" else "released", "| log:", log_path)
+        print("torque", "kept ON" if torque_on and ans.strip().lower() == "k" else "off", "| log:", log_path)
+
+
+COVER_DEG = dict(shoulder_pan=35, shoulder_lift=50, elbow_flex=60, wrist_flex=50, wrist_roll=70)
+CAP_MAX_ROT_DEG, CAP_MAX_TRANS_MM, CAP_MIN_CORNERS, CAP_MAX_ERR_PX = 0.15, 0.5, 12, 1.0
+
+
+def coverage_text(captured):
+    if not captured:
+        return "ranges: -"
+    E = np.array(captured)
+    rng = (E.max(0) - E.min(0)) * DEG
+    short = dict(shoulder_pan="pan", shoulder_lift="lift", elbow_flex="elbow", wrist_flex="wflex", wrist_roll="roll")
+    return " ".join(f"{short[j]} {r:.0f}/{COVER_DEG[j]}" for j, r in zip(JOINTS, rng))
+
+
+def save_capture(cap_dir, side, got, captured, goal, motors, intr_path, wlog):
+    E = np.array([g["s"]["enc"] for g in got])
+    R0 = got[0]["est"]["R"]
+    rot = max(rot_deg(R0, g["est"]["R"]) for g in got)
+    trans = max(float(np.linalg.norm(g["est"]["c"] - got[0]["est"]["c"]) * 1000) for g in got)
+    n = min(g["est"]["n"] for g in got)
+    err = max(g["est"]["err"] for g in got)
+    problems = []
+    if np.any(E.max(0) - E.min(0) > 1):
+        problems.append("encoders changed")
+    if rot > CAP_MAX_ROT_DEG or trans > CAP_MAX_TRANS_MM:
+        problems.append(f"camera moved {rot:.2f} deg / {trans:.1f} mm")
+    if n < CAP_MIN_CORNERS:
+        problems.append(f"only {n} corners")
+    if err > CAP_MAX_ERR_PX:
+        problems.append(f"PnP error {err:.2f} px")
+    if problems:
+        msg = "capture REJECTED: " + ", ".join(problems) + " - redo"
+        print("  " + msg)
+        return msg
+    k = 1 + max([int(p.name.split("_")[-1]) for p in cap_dir.glob(f"{side}_*")] or [0])
+    d = cap_dir / f"{side}_{k:02d}"
+    d.mkdir()
+    last = got[-1]
+    cv2.imwrite(str(d / "wrist.png"), last["frame"])
+    enc = np.median(E, axis=0)
+    rec = dict(
+        arm=side, index=k, captured_at=datetime.now().isoformat(timespec="seconds"),
+        joints=[f"{side}_arm_{j}" for j in JOINTS], enc_raw=enc.tolist(), enc_samples=E.astype(int).tolist(),
+        gripper_raw=float(np.median([g["grip"] for g in got])), torque_on=True, goal=[goal[m] for m in motors],
+        board=cp.CHARUCO, intrinsics_file=str(intr_path), image="wrist.png", image_is_frame=len(got) - 1,
+        frames=[dict(t=g["t_frame"], ids=g["det"]["ids"], corners_px=g["det"]["corners_px"], rvec=g["est"]["rvec"],
+                     tvec=g["est"]["tvec"], pnp_err_px=round(g["est"]["err"], 4)) for g in got],
+        steadiness=dict(rot_deg=round(rot, 4), trans_mm=round(trans, 3), min_corners=n, max_pnp_err_px=round(err, 4)))
+    (d / "capture.json").write_text(json.dumps(rec, indent=1))
+    captured.append(enc)
+    wlog(dict(type="capture", dir=str(d), enc=enc.tolist(), rot_spread=rot, trans_spread=trans, n=n))
+    msg = f"saved {d.name}: {n} corners, spread {rot:.2f} deg / {trans:.2f} mm"
+    print("  " + msg + " | " + coverage_text(captured))
+    return msg
 
 
 def mean_pose(ss):

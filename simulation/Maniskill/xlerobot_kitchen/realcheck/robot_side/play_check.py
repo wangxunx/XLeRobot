@@ -21,7 +21,7 @@ steady gives the camera pose relative to the board (PnP, ~0.05 deg / ~0.3 mm noi
 3. Hand-eye capture (plan B, --session NAME): t toggles the arm torque (support the arm before
    releasing it), pose the arm by hand, t again to lock it, take the hand off, wait for STEADY, press c.
    c records ~0.6 s of steady frames and saves only if the encoders did not change, the camera pose
-   spread is < 0.15 deg / 0.5 mm, >= 12 corners and PnP error < 1 px. The window shows the joint ranges
+   spread is < 0.3 deg / 2 mm, >= 12 corners and PnP error < 1 px. The window shows the joint ranges
    covered so far (green when enough). Saved to handeye/<session>/<arm>_NN/{wrist.png,capture.json}.
 
 Keys: 1-5 sweep a joint | t torque on/off | c capture (with --session) | r reset push statistics |
@@ -361,7 +361,7 @@ def main():
 
 
 COVER_DEG = dict(shoulder_pan=35, shoulder_lift=50, elbow_flex=60, wrist_flex=50, wrist_roll=70)
-CAP_MAX_ROT_DEG, CAP_MAX_TRANS_MM, CAP_MIN_CORNERS, CAP_MAX_ERR_PX = 0.15, 0.5, 12, 1.0
+CAP_MAX_ROT_DEG, CAP_MAX_TRANS_MM, CAP_MIN_CORNERS, CAP_MAX_ERR_PX = 0.3, 2.0, 12, 1.0  # PnP noise ~0.5-1 mm in depth
 
 
 def coverage_text(captured):

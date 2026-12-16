@@ -231,10 +231,39 @@ class XLeKitchenPnPEnv(XLeRobotKitchenEnv):
         for shift in self.ROBOT_SHIFTS:
             if shift and not self._shift_robot(p0, yaw0, shift):
                 continue
-            if self._place_objects() and self._settle_objects() and self.robot_clear():
+            if self._place_objects() and self._settle_objects() and self.robot_clear() and self.pick_visible_from_head():
                 self.objects_ok = True
                 break
         self.instruction = self._make_instruction() if self.objects_ok else ""
+
+    # Pilot validation (2026-12-16): with the SO-101 ready pose the pick object spawned under the ready
+    # gripper in 14% of the scenes (11 of 13 left-arm), invisible from the head camera at the start.
+    # Require a line of sight from the head camera to at least PICK_MIN_VISIBLE of the sample points.
+    PICK_MIN_VISIBLE = 2
+
+    def pick_visible_from_head(self) -> bool:
+        from ..geometry import raycast
+
+        links = {l.name: l for l in self.agent.robot.get_links()}
+        cam = links["head_camera_link"].pose.p[0].cpu().numpy().astype(np.float64)
+        pick = self.task_objs["pick"]
+        pose = pick.actor.pose
+        from transforms3d.quaternions import quat2mat
+
+        R, t = quat2mat(pose.q[0].cpu().numpy()), pose.p[0].cpu().numpy()
+        c, h = (pick.lo + pick.hi) / 2, (pick.hi - pick.lo) / 2
+        pts = [c, c + [0, 0, 0.8 * h[2]], c + [0.5 * h[0], 0, 0.5 * h[2]], c - [0.5 * h[0], 0, -0.5 * h[2]],
+               c + [0, 0.5 * h[1], 0.5 * h[2]], c - [0, 0.5 * h[1], -0.5 * h[2]]]
+        seen = 0
+        for p in pts:
+            w = R @ np.asarray(p) + t
+            d = w - cam
+            dist = float(np.linalg.norm(d))
+            o = cam + d / dist * 0.06  # start outside the head shell
+            hit = raycast(self, o, d, dist)
+            if hit is None or hit[1] == pick.actor.name or hit[0] >= dist - 0.08:
+                seen += 1
+        return seen >= self.PICK_MIN_VISIBLE
 
     SETTLE_STEPS = 60  # physics steps (sim 120 Hz) to let spawned objects find a resting pose
     SETTLE_MAX_SHIFT = 0.02

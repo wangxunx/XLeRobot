@@ -66,6 +66,46 @@ def save_episode(path: Path, env_id: str, seed: int, actions, states, arm: str):
     os.replace(tmp, path)
 
 
+# Physics sanity of a successful episode (pilot validation 2026-12-16): a release can flick the object off
+# the rigid SO-101 jaw collision (croissant thrown at 2.6 m/s / 105 rad/s, then landing on the plate - still
+# a "success"), and round fruit can still be rolling when the episode starts. Such episodes are dropped.
+# Also dropped: an arm joint pushed far off its (stiff) drive target - only possible when a contact blows up
+# (a cup wedged between the fingers and a plate twisted the wrist roll by 64 deg) - and a container tipped by
+# the demo (an apple dropped into a bowl rocked it by 27 deg; a cup set down against a bowl tilted it 22 deg).
+MAX_PICK_SPEED, MAX_OTHER_SPEED, MAX_ANG_SPEED, MAX_START_SPEED = 1.5, 0.5, 60.0, 0.05  # m/s, m/s, rad/s, m/s
+MAX_JOINT_TRACK_DEG, MAX_TARGET_TILT_DEG = 20.0, 15.0
+
+
+def physics_glitch(states, actions=None) -> str | None:
+    import numpy as np
+
+    st = _stack(states)
+    actors = st["actors"]
+    tq = actors[[k for k in actors if k.startswith("target")][0]][:, 3:7]
+    tilt = np.degrees(np.arccos(np.clip(np.abs(1 - 2 * (tq[:, 1] ** 2 + tq[:, 2] ** 2)), 0, 1)))
+    if tilt.max() > MAX_TARGET_TILT_DEG:
+        return "glitch: target tipped"
+    if actions is not None and len(actions) > 3:
+        from xlerobot_kitchen.kitchen_env import ARM1, ARM2, QPOS_NAMES
+
+        rob = st["articulations"]["xlerobot_front"]
+        qi = [QPOS_NAMES.index(n) for n in ARM1 + ARM2]
+        q = rob[:, 13:13 + len(QPOS_NAMES)][:, qi]
+        a = np.asarray(actions)[:, :10]  # pd_joint_pos_dual_arm: absolute arm targets (rad), arm1 then arm2
+        err = np.degrees(np.abs(a[:-3] - q[4:len(a) + 1]))
+        if err.max() > MAX_JOINT_TRACK_DEG:
+            return "glitch: arm joint pushed off target"
+    for name, a in actors.items():
+        v = np.linalg.norm(a[:, 7:10], axis=1)
+        w = np.linalg.norm(a[:, 10:13], axis=1)
+        role = name.rsplit("_", 1)[0]
+        if v[:10].max() > MAX_START_SPEED:
+            return f"glitch: {role} moving at start"
+        if v.max() > (MAX_PICK_SPEED if role == "pick" else MAX_OTHER_SPEED) or w.max() > MAX_ANG_SPEED:
+            return f"glitch: {role} too fast"
+    return None
+
+
 class EpisodeRecorder:
     """Thin wrapper that records actions and env states of the current episode."""
 
@@ -128,6 +168,10 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
             ok, steps, why = ScriptedPnP(rec, np.random.RandomState(seed), cfg).run(max_steps=args.max_steps)
         except Exception as e:  # keep the worker alive; a bad scene must not kill the run
             ok, steps, why = False, 0, f"error: {type(e).__name__}"
+        if ok:
+            glitch = physics_glitch(rec.states, rec.actions)
+            if glitch:
+                ok, why = False, glitch
         reasons["ok" if ok else why.split(" (")[0]] += 1
         if ok:
             save_episode(out / f"ep_{seed:07d}.h5", args.task, seed, rec.actions, rec.states, arm)

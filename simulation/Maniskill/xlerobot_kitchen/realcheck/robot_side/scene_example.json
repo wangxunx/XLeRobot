@@ -1,0 +1,49 @@
+{
+  "board": "ChArUco 7x5 squares, 35 mm squares, 26 mm ArUco DICT_4X4_50 markers (calib/charuco_7x5_35mm_A4.pdf), pattern face up, long side (7 squares) left-right; near edge of the pattern 15.2 cm in front of the base front face, centred laterally; pattern surface 77.7 cm above the floor",
+  "board_type": "charuco",
+  "board_charuco": {
+    "squares": [
+      7,
+      5
+    ],
+    "square_m": 0.035,
+    "marker_m": 0.026,
+    "dictionary": "DICT_4X4_50"
+  },
+  "board_near_edge_from_base_front_m": 0.152,
+  "board_lateral_offset_m": 0.0,
+  "board_surface_height_m": 0.777,
+  "desk_height_m": 0.73,
+  "head_camera": {
+    "lens_center_height_above_floor_m_measured": 1.14,
+    "intrinsics_estimate": {
+      "fx": 337.2,
+      "fy": 337.2,
+      "cx": 320.0,
+      "cy": 240.0,
+      "dist": "assumed zero",
+      "hfov_deg": 87.0,
+      "vfov_deg": 70.9,
+      "method": "PnP on the flat board, focal chosen so camera height matches the tape measurement; reproj err 0.15 px"
+    },
+    "pose_estimate": {
+      "pitch_down_deg": 44.9,
+      "roll_deg": 0.8,
+      "horizontal_behind_base_front_m": 0.106,
+      "lateral_offset_m": 0.0,
+      "head_motor_2_raw": 2222,
+      "head_motor_1_raw": 2033
+    }
+  },
+  "previous_checkerboard_capture": {
+    "board": "checkerboard 10x7 squares (9x6 inner corners), 25 mm squares, lying flat on a 4.5 cm foam block on the desk; near edge of the pattern 16.7 cm in front of the base front face, roughly centered laterally; board surface 77.5 cm above floor; desk top 73 cm above floor",
+    "board_square_m": 0.025,
+    "board_inner_corners": [
+      9,
+      6
+    ],
+    "board_near_edge_from_base_front_m": 0.167,
+    "board_lateral_offset_m": 0.0,
+    "board_surface_height_m": 0.775
+  }
+}

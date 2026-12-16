@@ -116,7 +116,11 @@ def build_env(scene: dict, sizes: dict, fovs: dict, device: str):
 
     import mani_skill.envs.sapien_env  # noqa
     RealCompareEnv.black_parity = scene.get("black_parity", 0)
-    cfgs = {c: dict(width=w, height=h, fov=fovs[c]) for c, (w, h) in sizes.items()}
+    from xlerobot_kitchen import robot as _robot
+    if _robot.HW == "xle040":  # calibrated intrinsics of the real cameras
+        cfgs = _robot.sensor_overrides(sizes)
+    else:
+        cfgs = {c: dict(width=w, height=h, fov=fovs[c]) for c, (w, h) in sizes.items()}
     return gym.make("XLeRealCompare-v1", obs_mode="rgb", sim_backend="cpu", render_backend=device, sensor_configs=cfgs,
                     control_mode="pd_joint_pos_dual_arm")
 

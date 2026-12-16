@@ -502,3 +502,19 @@ python -m mani_skill.trajectory.replay_trajectory --traj-path <h5> --use-env-sta
   - 只用 3 个姿态拟合不够可靠，按实测 27 cm 间距约束后残差有 2–3 cm。
   - 需要用 ChArUco 板（`calib/charuco_7x5_35mm_A4.pdf`）对每条臂拍 8–10 个姿态，做手眼标定。
   - 标定后只需重新映射 state/action 的数值，视频不用重新渲染。
+
+### 验证 + 标定后的数据集 xle_kitchen_pnp_v6（2026-12-16）
+- **采集前验证**（`5936e39`，详见 `scripts/validate_pilot.py`、`scripts/audit_objects.py`）：
+  - 修复 RoboCasa 物体 `refquat` 朝向错误（`dbf1378`，影响 v1–v5）；
+  - 采集时过滤物理异常回合：开始时还在滚动、松爪时被甩飞、接触约束发散、容器被碰歪；
+  - 要求头部相机能看到待抓物体。
+- **真机标定**（`6fe7332`，方法见 `realcheck/CALIBRATION_CN.md`）：
+  - 三个相机用实测内参；
+  - 腕部相机安装位置按手指轮廓修正；
+  - 关节映射 `joint_map_xle040.yaml`：采用 LeRobot `use_degrees` 单位，零点约定按方案 A。
+- **数据集**：`~/project/xle_kitchen_data/lerobot/xle_kitchen_pnp_v6`，32 GB。
+  - 9216 条 episode：面包 3044、水果 3096、杯子 3076；每个任务左右臂各占一半。
+  - 3,185,418 帧，66 种指令；渲染参数记录在 `meta/sim_render.json`。
+  - 用 openpi 版本的 lerobot 校验，结果 OK。
+  - 随机抽 300 条跑 15 项自动检查，全部通过（300/300）。
+- **清理**：已删除 v1–v5 数据集及其原始数据、早期试采数据，共约 135 GB。

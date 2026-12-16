@@ -1,3 +1,31 @@
+diff --git a/scripts/compute_norm_stats.py b/scripts/compute_norm_stats.py
+index c8aef87..cc04a66 100644
+--- a/scripts/compute_norm_stats.py
++++ b/scripts/compute_norm_stats.py
+@@ -108,6 +108,23 @@ def main(config_name: str, max_frames: int | None = None):
+ 
+     norm_stats = {key: stats.get_statistics() for key, stats in stats.items()}
+ 
++    # Optional floor on the quantile range (XLeRobot: near-constant dims would otherwise be blown up
++    # by quantile normalisation); widened symmetrically around the centre, std floored likewise.
++    min_range = getattr(config.data, "min_quantile_range", None)
++    if min_range:
++        for key, ns in norm_stats.items():
++            rng = ns.q99 - ns.q01
++            small = rng < min_range
++            if small.any():
++                mid = (ns.q99 + ns.q01) / 2
++                print(f"{key}: dims {np.flatnonzero(small).tolist()} have q99-q01 {np.round(rng[small], 4).tolist()} < {min_range}; widened")
++                norm_stats[key] = normalize.NormStats(
++                    mean=ns.mean,
++                    std=np.maximum(ns.std, min_range / 4),
++                    q01=np.where(small, mid - min_range / 2, ns.q01),
++                    q99=np.where(small, mid + min_range / 2, ns.q99),
++                )
++
+     output_path = config.assets_dirs / data_config.repo_id
+     print(f"Writing stats to: {output_path}")
+     normalize.save(output_path, norm_stats)
 diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
 index c7ddd2b..736741e 100644
 --- a/scripts/train_pytorch.py
@@ -267,10 +295,18 @@ index 0000000..bac9a4c
 +        rest = np.zeros(actions.shape[:-1] + (ROBOT_DIMS - ARM_DIMS,), dtype=actions.dtype)  # head, base
 +        return {"actions": np.concatenate([actions, rest], axis=-1)}
 diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
-index 4ca47e1..4d5c0cb 100644
+index 4ca47e1..ce37343 100644
 --- a/src/openpi/training/config.py
 +++ b/src/openpi/training/config.py
-@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
+@@ -5,6 +5,7 @@ from collections.abc import Sequence
+ import dataclasses
+ import difflib
+ import logging
++import os
+ import pathlib
+ from typing import Any, Literal, Protocol, TypeAlias
+ 
+@@ -20,6 +21,7 @@ import openpi.models.tokenizer as _tokenizer
  import openpi.policies.aloha_policy as aloha_policy
  import openpi.policies.droid_policy as droid_policy
  import openpi.policies.libero_policy as libero_policy
@@ -278,7 +314,7 @@ index 4ca47e1..4d5c0cb 100644
  import openpi.shared.download as _download
  import openpi.shared.normalize as _normalize
  import openpi.training.droid_rlds_dataset as droid_rlds_dataset
-@@ -278,6 +279,50 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
+@@ -278,6 +280,55 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
          )
  
  
@@ -289,6 +325,11 @@ index 4ca47e1..4d5c0cb 100644
 +    Actions in the dataset are absolute joint targets; joints are converted to deltas relative to
 +    the current state, grippers stay absolute.
 +    """
++
++    # Lower bound on q99 - q01 (dataset units: deg / gripper 0..100) applied by compute_norm_stats.py.
++    # Near-constant dims (v6: both wrist rolls) otherwise get a ~0 quantile range and quantile
++    # normalisation blows physics jitter up by orders of magnitude (the first XLeRobot run went NaN).
++    min_quantile_range: float | None = None
 +
 +    @override
 +    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -329,7 +370,7 @@ index 4ca47e1..4d5c0cb 100644
  @dataclasses.dataclass(frozen=True)
  class LeRobotLiberoDataConfig(DataConfigFactory):
      """
-@@ -484,6 +529,12 @@ class TrainConfig:
+@@ -484,6 +535,12 @@ class TrainConfig:
  
      # Precision for PyTorch training.
      pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
@@ -342,12 +383,49 @@ index 4ca47e1..4d5c0cb 100644
  
      lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
      optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
-@@ -762,6 +813,44 @@ _CONFIGS = [
+@@ -762,6 +819,81 @@ _CONFIGS = [
          num_train_steps=30_000,
      ),
      #
 +    # XLeRobot (sim kitchen pick-and-place, LeRobot dataset under $HF_LEROBOT_HOME/<repo_id>).
 +    #
++    TrainConfig(
++        name="pi05_xlerobot_kitchen_v6",
++        # XLeRobot 0.4.0 kitchen sim data v6 (SO-101 arms, real-robot camera calibration, LeRobot
++        # use_degrees units): Hugging Face dataset wangxun1010/xle_kitchen_pnp_v6 (tag v2.1), loaded from
++        # $HF_LEROBOT_HOME/wangxun1010/xle_kitchen_pnp_v6 or downloaded on first use.
++        model=pi0_config.Pi0Config(pi05=True, action_horizon=30, pytorch_compile_mode=None),
++        data=LeRobotXLeRobotDataConfig(
++            repo_id="wangxun1010/xle_kitchen_pnp_v6",
++            base_config=DataConfig(prompt_from_task=True),
++            min_quantile_range=2.0,
++        ),
++        batch_size=32,
++        lr_schedule=_optimizer.CosineDecaySchedule(
++            warmup_steps=1_000,
++            peak_lr=5e-5,
++            decay_steps=30_000,
++            decay_lr=5e-6,
++        ),
++        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
++        ema_decay=None,
++        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++        # PyTorch pi05_base (examples/convert_jax_model_to_pytorch.py); override per machine with
++        # XLE_PI05_BASE_PYTORCH or --pytorch-weight-path
++        pytorch_weight_path=os.environ.get("XLE_PI05_BASE_PYTORCH", "/home/xunwang2/project/xle_pi05/checkpoints/pi05_base_pytorch_bf16"),
++        # Frozen params: see pi05_xlerobot_kitchen. Keep them frozen on any GPU: layer 17's post-attention
++        # path and the final norm get no gradient, so unfreezing them breaks DDP with
++        # find_unused_parameters=False. On 64+ GB GPUs pass --pytorch-optimizer-foreach (faster step).
++        pytorch_freeze_patterns=(
++            "lm_head", "embed_tokens",
++            "language_model.layers.17.self_attn.o_proj", "language_model.layers.17.mlp",
++            "language_model.layers.17.post_attention_layernorm", "language_model.norm",
++        ),
++        pytorch_ddp_find_unused_parameters=False,
++        pytorch_optimizer_foreach=False,
++        num_train_steps=30_000,
++        num_workers=16,
++    ),
 +    TrainConfig(
 +        name="pi05_xlerobot_kitchen",
 +        # 1 s at 30 fps; eager inference (max-autotune compile blocks the websocket server for

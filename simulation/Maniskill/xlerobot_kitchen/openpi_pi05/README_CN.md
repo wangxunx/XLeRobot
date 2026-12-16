@@ -31,3 +31,74 @@ HF_LEROBOT_HOME=~/project/xle_kitchen_data/lerobot python scripts/compute_norm_s
 - **训练保护**：`train_pytorch.py` 在梯度范数非有限时跳过该步更新（超过 100 次则报错退出）。
   - action_horizon=30，即 30 fps 下 1 秒。
 - **训练超参**：batch 32，lr 5e-5，余弦衰减，warmup 1k 步，训练 30k 步。
+
+## 配置 `pi05_xlerobot_kitchen_v6`（v6 数据，真机标定版）
+- 数据集 `wangxun1010/xle_kitchen_pnp_v6`（Hugging Face，tag `v2.1`）：9216 条、318 万帧，SO-101 臂，相机按真机标定，
+  关节单位与 LeRobot `use_degrees=True` 一致（见 `joint_map_xle040.yaml`）。
+- 模型、12 维输入、delta 动作、超参与 `pi05_xlerobot_kitchen` 相同；区别：
+  - `min_quantile_range=2.0`：`compute_norm_stats.py` 把 q99−q01 小于 2（度/夹爪百分比）的维度放宽到 2，
+    防止近似恒定的维度（如手腕旋转）在 quantile 归一化后放大噪声；
+  - 基座权重路径可用环境变量 `XLE_PI05_BASE_PYTORCH` 或 `--pytorch-weight-path` 覆盖。
+- 归一化统计量已随仓库提供：`norm_stats/pi05_xlerobot_kitchen_v6/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`
+  （5 万帧采样），复制到 `openpi/assets/` 下同样的相对路径即可，不必重算。
+- 冻结参数（`lm_head`、`embed_tokens`、第 17 层注意力之后的部分、最终 norm）在任何 GPU 上都保持冻结：
+  它们本来就没有梯度，放开会让 `find_unused_parameters=False` 的 DDP 报错。
+
+## 在数据中心 GPU 上训练 v6（NVIDIA 或 AMD Instinct）
+以下 `W` 为工作目录，`R` 为本仓库 `openpi_pi05` 目录。
+
+### 1. 代码与环境
+```bash
+W=/data/xle_pi05; R=<XLeRobot 仓库>/simulation/Maniskill/xlerobot_kitchen/openpi_pi05
+git clone https://github.com/Physical-Intelligence/openpi.git $W/openpi
+git -C $W/openpi checkout 215abfb217dbac7d5f1273282331b9b1866c0479
+git -C $W/openpi apply $R/openpi_215abfb_xlerobot.patch
+```
+- **NVIDIA（CUDA）**：用 openpi 官方的 uv 环境，Python 解释器为 `$W/openpi/.venv/bin/python`，训练时 `PY=` 指向它。
+  ```bash
+  cd $W/openpi && GIT_LFS_SKIP_SMUDGE=1 uv sync && uv pip install -e .
+  cp -r src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/
+  ```
+- **AMD Instinct（ROCm）**：`W=$W bash $R/setup_env.sh`，生成 `$W/venv`（ROCm 7.2.1 的 torch 2.9.1 wheel 同样支持 gfx942/MI300）。
+
+### 2. 数据集
+```bash
+huggingface-cli login            # 数据集是私有仓库时需要
+huggingface-cli download wangxun1010/xle_kitchen_pnp_v6 --repo-type dataset --revision v2.1 \
+    --local-dir $W/lerobot/wangxun1010/xle_kitchen_pnp_v6
+```
+约 32 GB、3.7 万个文件。训练时 `HF_LEROBOT_HOME=$W/lerobot`（`run_train_dc.sh` 的默认值），并设 `HF_HUB_OFFLINE=1`，不再联网检查。
+
+### 3. 基座权重（PyTorch bf16）
+两种方式任选：
+- 从本机拷贝已转换好的权重（6.8 GB）：`/home/xunwang2/project/xle_pi05/checkpoints/pi05_base_pytorch_bf16/` → `$W/checkpoints/pi05_base_pytorch_bf16/`；
+- 在新机器上转换：
+  ```bash
+  cd $W/openpi
+  OPENPI_DATA_HOME=$W/cache $PY -c "from openpi.shared import download; print(download.maybe_download('gs://openpi-assets/checkpoints/pi05_base'))"
+  $PY examples/convert_jax_model_to_pytorch.py --checkpoint_dir $W/cache/openpi-assets/checkpoints/pi05_base \
+      --config_name pi05_xlerobot_kitchen_v6 --output_path $W/checkpoints/pi05_base_pytorch_bf16 --precision bfloat16
+  ```
+
+### 4. 归一化统计量
+```bash
+mkdir -p $W/openpi/assets && cp -r $R/norm_stats/pi05_xlerobot_kitchen_v6 $W/openpi/assets/
+```
+（或重算：`HF_LEROBOT_HOME=$W/lerobot $PY scripts/compute_norm_stats.py --config-name pi05_xlerobot_kitchen_v6 --max-frames 50000`）
+
+### 5. 训练
+```bash
+W=$W GPUS=0,1,2,3,4,5,6,7 EXP=v6_run1 FOREACH=1 [PY=$W/openpi/.venv/bin/python] $R/run_train_dc.sh 2>&1 | tee $W/v6_run1.log
+```
+- `BATCH` 是全局 batch（各卡平分），默认 32；GPU 数需能整除它。
+- 显存 ≥64 GB 时加 `FOREACH=1`（AdamW foreach，优化器步更快）；32 GB 卡不要加。
+- 中断后用同样的命令重跑，会从最新 checkpoint 续训（`--resume`）。
+- checkpoint 保存在 `$W/checkpoints/train/pi05_xlerobot_kitchen_v6/<EXP>/<step>/`，每 2000 步保存一次，并永久保留每 10000 步的 checkpoint。
+- 会话退出时作业不能被杀：用 `tmux`/`nohup`，或集群的作业调度器（Slurm 等）提交。
+- 训练 30k 步 × batch 32 ≈ 96 万个样本，约为 v6 帧数的 0.3 遍；要训更久可设 `STEPS=`（学习率余弦衰减固定在 30k 步结束）。
+
+### 6. 训练完成后
+把 `$W/checkpoints/train/pi05_xlerobot_kitchen_v6/<EXP>/<step>/` 拷回本机，用 `serve.sh` 和 `eval_ckpt.sh` 在仿真中评测，再上真机。
+
+> 已验证（2026-12-16，本机 R9700 单卡，batch 4，20 步）：权重加载、数据读取、loss 有限（0.08–0.28）、grad_norm≈2、
+> checkpoint 保存（含 `assets/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`）均正常；单卡显存峰值约 26 GB。

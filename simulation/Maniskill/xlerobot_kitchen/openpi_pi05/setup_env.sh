@@ -3,7 +3,7 @@
 # Follows pi05_bench/Dockerfile.pi05 (explicit pins from openpi's uv.lock) with the ROCm 7.2.1
 # torch wheel already validated on this machine; JAX is CPU-only (checkpoint conversion).
 set -euo pipefail
-W=/home/xunwang2/project/xle_pi05
+W=${W:-/home/xunwang2/project/xle_pi05}
 V=$W/venv
 uv venv --python 3.12 $V
 uv pip install --python $V/bin/python \

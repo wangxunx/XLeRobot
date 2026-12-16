@@ -35,6 +35,48 @@ def _parse_backend_device_id(backend):
 
 _ms_backend.parse_backend_device_id = _parse_backend_device_id
 
+# mani_skill 3.0.1's MJCF loader ignores <mesh refquat/refpos> ("# TODO refquat"). Many RoboCasa
+# objaverse objects use it (all bananas and pears, most lemons / mugs / croissants, ...), so their meshes
+# were loaded in the wrong orientation: bananas standing on end, mugs on their side, and - with our proxy
+# container collisions, which follow the model's sites - plates rendered upright while physically flat.
+# MuJoCo semantics: vertices are shifted by -refpos and rotated by conj(refquat), i.e. the geom pose is
+# composed with the inverse reference pose. Done by rewriting the geom's pos/quat for the call.
+import importlib  # noqa: E402
+
+_ms_mjcf = importlib.import_module("mani_skill.utils.building._mjcf_loader")
+from transforms3d import quaternions as _tq  # noqa: E402
+
+_orig_build_geom = _ms_mjcf.MJCFLoader._build_geom
+
+
+def _build_geom_with_refquat(self, geom, builder, defaults):
+    mesh = geom.attrib.get("mesh")
+    ma = self._meshes[mesh].attrib if mesh and mesh in self._meshes else {}
+    if "refquat" not in ma and "refpos" not in ma:
+        return _orig_build_geom(self, geom, builder, defaults)
+    q_ref = np.fromstring(ma.get("refquat", "1 0 0 0"), sep=" ")
+    q_ref = q_ref / np.linalg.norm(q_ref)
+    scale = np.fromstring(ma.get("scale", "1 1 1"), sep=" ")
+    p_ref = np.fromstring(ma.get("refpos", "0 0 0"), sep=" ") * scale
+    q_geom = _ms_mjcf._parse_orientation(geom.attrib, self._use_degrees, self._euler_seq)
+    p_geom = np.fromstring(geom.attrib.get("pos", "0 0 0"), sep=" ")
+    q_inv = _tq.qinverse(q_ref)
+    q_new = _tq.qmult(q_geom, q_inv)
+    p_new = p_geom + _tq.rotate_vector(-_tq.rotate_vector(p_ref, q_inv), q_geom)
+    saved = dict(geom.attrib)
+    for k in ("euler", "axisangle", "xyaxes", "zaxis"):
+        geom.attrib.pop(k, None)
+    geom.attrib["quat"] = " ".join(f"{v:.10g}" for v in q_new)
+    geom.attrib["pos"] = " ".join(f"{v:.10g}" for v in p_new)
+    try:
+        return _orig_build_geom(self, geom, builder, defaults)
+    finally:
+        geom.attrib.clear()
+        geom.attrib.update(saved)
+
+
+_ms_mjcf.MJCFLoader._build_geom = _build_geom_with_refquat
+
 # Active-joint order of the xlerobot articulation (mani_skill 3.0.1):
 QPOS_NAMES = [
     "root_x_axis_joint", "root_y_axis_joint", "root_z_rotation_joint",

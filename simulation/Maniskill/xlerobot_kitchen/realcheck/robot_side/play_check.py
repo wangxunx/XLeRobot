@@ -20,11 +20,15 @@ steady gives the camera pose relative to the board (PnP, ~0.05 deg / ~0.3 mm noi
   python play_check.py --arm left            # opens a window on the robot desktop (not over SSH)
 3. Hand-eye capture (plan B, --session NAME): t toggles the arm torque (support the arm before
    releasing it), pose the arm by hand, t again to lock it, take the hand off, wait for STEADY, press c.
-   c records ~0.6 s of steady frames and saves only if the encoders did not change, the camera pose
+   c first SETTLES the arm (each joint servo-driven 3.5 deg away and back, hands off: hand posing leaves
+   0.5-4 deg of play between encoders and links that the encoders cannot see; servo-driven motion puts
+   it in a repeatable state, see the sweep test) and then records ~0.6 s of steady frames; it saves only if the encoders did not change, the camera pose
    spread is < 0.3 deg / 2 mm, >= 12 corners and PnP error < 1 px. The window shows the joint ranges
    covered so far (green when enough). Saved to handeye/<session>/<arm>_NN/{wrist.png,capture.json}.
 
-Keys: 1-5 sweep a joint | t torque on/off | c capture (with --session) | r reset push statistics |
+   s = settle only (no capture): shows how much the camera moved during the settle (pre/post).
+Keys: 1-5 sweep a joint | t torque on/off | c settle + capture (with --session) | s settle only |
+      r reset push statistics |
       q / ESC quit (asks before releasing torque).
 Before a sweep: camera ~20-35 cm above the board, board fully visible, nothing within ~5 cm of the arm.
 Log (every steady sample + sweep results): play_logs/<arm>_<time>.jsonl
@@ -51,6 +55,8 @@ STEADY_S = 0.4        # encoders unchanged (+-1 tick) for this long before a fra
 FRAME_AGE_S = 0.12    # use the frame taken this long ago (inside the steady window)
 MIN_CORNERS = 10
 SPEED_DEG_S = 12.0
+SETTLE_TICKS = 40     # settle: each joint servo-driven 3.5 deg back and to the goal again (hands off)
+SETTLE_DWELL_S = 0.35
 DWELL_S = 1.5         # wait at each sweep stop before measuring
 MEASURE_S = 0.8
 
@@ -253,21 +259,50 @@ def main():
                     samples.pop(0)
                 if sweep is not None and sweep["phase"] == "measure":
                     sweep["meas"][sweep["k"]].append(s)
-                if capture is not None:
+                if capture is not None and capture["phase"] == "pre":
+                    capture["pre"].append(s)
+                if capture is not None and capture["phase"] == "collect":
                     capture["got"].append(dict(s=s, frame=frame.copy(), det=det, est=est, grip=grip_raw, t_frame=t_f))
                 wlog(dict(type="steady", t=now, enc=enc.astype(int).tolist(), rvec=est["rvec"], tvec=est["tvec"],
                           n=est["n"], err_px=round(est["err"], 3), sweep=None if sweep is None else [sweep["m"], sweep["k"]]))
 
-            # capture evaluation
+            # capture state machine: pre (pose before the settle) -> settle (servo) -> collect -> save
             if capture is not None:
-                got = capture["got"]
-                if len(got) >= 4 and now - capture["t0"] > 0.6:
-                    cap_msg = save_capture(cap_dir, side, got, captured, goal, motors, a.intrinsics, wlog)
-                    capture = None
-                elif now - capture["t0"] > 3.0:
-                    cap_msg = "capture FAILED: not steady / board not seen well (hands off? >= 12 corners?)"
-                    print("  " + cap_msg)
-                    capture = None
+                ph = capture["phase"]
+                if ph == "pre" and ((len(capture["pre"]) >= 3 and now - capture["t0"] > 0.6) or now - capture["t0"] > 2.0):
+                    capture.update(phase="settle", t0=now, k=0, start=goal[capture["steps"][0][0]], move=True)
+                elif ph == "settle":
+                    m_, tgt = capture["steps"][capture["k"]]
+                    if capture["move"]:
+                        dist = tgt - capture["start"]
+                        f_ = min(1.0, (now - capture["t0"]) / max(abs(dist) * DEG / SPEED_DEG_S, 0.05))
+                        goal[m_] = int(round(capture["start"] + f_ * dist))
+                        bus.sync_write("Goal_Position", {m_: goal[m_]}, normalize=False)
+                        if f_ >= 1.0:
+                            capture.update(move=False, t0=now)
+                    elif now - capture["t0"] > SETTLE_DWELL_S:
+                        if capture["k"] + 1 < len(capture["steps"]):
+                            capture["k"] += 1
+                            m_ = capture["steps"][capture["k"]][0]
+                            capture.update(move=True, t0=now, start=goal[m_])
+                        else:
+                            capture.update(phase="collect", t0=now, got=[])
+                elif ph == "collect":
+                    got = capture["got"]
+                    if len(got) >= 4 and now - capture["t0"] > 0.6:
+                        settle = settle_change(capture["pre"], got)
+                        if capture["save"]:
+                            cap_msg = save_capture(cap_dir, side, got, captured, goal, motors, a.intrinsics, wlog, settle)
+                        else:
+                            cap_msg = (f"settle moved the camera {settle['pre_rot_deg']:.2f} deg / {settle['pre_trans_mm']:.1f} mm"
+                                       if settle else "settle done (no steady view before it)")
+                            print("  " + cap_msg)
+                            wlog(dict(type="settle", t=now, enc=got[-1]["s"]["enc"].tolist(), **(settle or {})))
+                        capture = None
+                    elif now - capture["t0"] > 3.5:
+                        cap_msg = "capture FAILED: not steady / board not seen well (hands off? >= 12 corners?)"
+                        print("  " + cap_msg)
+                        capture = None
 
             # display
             vis = frame.copy()
@@ -291,7 +326,10 @@ def main():
                 lines.append(f"SWEEP {sweep['m']} stop {sweep['k'] + 1}/5 {sweep['phase']}")
             for r in results[-2:]:
                 lines.append(f"{r['joint'][:13]}: scale {r['scale_diff_deg']:+.2f}  return {r['return_cam_deg']:.2f} deg  {'OK' if r['ok'] else 'FAIL'}")
-            lines.append("keys: 1-5 sweep | t torque | c capture | r reset | q quit")
+            if capture is not None:
+                lines.append(f"CAPTURE: {capture['phase']}" + (f" {capture['k'] + 1}/{len(capture['steps'])}" if capture["phase"] == "settle" else "")
+                             + "  - hands off")
+            lines.append("keys: 1-5 sweep | t torque | c settle+capture | s settle | r reset | q quit")
             for i, s_ in enumerate(lines):
                 c_ = col if s_.startswith("PLAY") else (0, 255, 255)
                 cv2.putText(vis, s_, (8, 20 + 20 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
@@ -315,16 +353,23 @@ def main():
                     ref = None
                     print(f"  torque ON, locked at {[goal[m] for m in motors]}")
                 wlog(dict(type="torque", on=torque_on, t=now, goal=goal))
-            if key == ord("c"):
-                if not cap_dir:
+            if key in (ord("c"), ord("s")):
+                if key == ord("c") and not cap_dir:
                     cap_msg = "start with --session NAME to capture"
                 elif not torque_on:
                     cap_msg = "lock the arm first (t), take the hand off, then c"
                 elif sweep is not None or capture is not None:
                     pass
                 else:
-                    capture = dict(t0=now, got=[])
-                    cap_msg = "capturing... keep still"
+                    if goal != home:
+                        goal = dict(home)
+                        bus.sync_write("Goal_Position", goal, normalize=False)
+                    steps = []
+                    for m_ in motors:
+                        off = -SETTLE_TICKS if home[m_] - SETTLE_TICKS >= lim[m_][0] else SETTLE_TICKS
+                        steps += [(m_, home[m_] + off), (m_, home[m_])]
+                    capture = dict(phase="pre", t0=now, pre=[], got=[], steps=steps, save=key == ord("c"))
+                    cap_msg = "settling + capturing... hands off" if key == ord("c") else "settling... hands off"
             if key == ord("r"):
                 samples.clear(); ref = None
                 play.update(rot=0.0, trans=0.0, pairs=0, rot_pair=None)
@@ -373,7 +418,17 @@ def coverage_text(captured):
     return " ".join(f"{short[j]} {r:.0f}/{COVER_DEG[j]}" for j, r in zip(JOINTS, rng))
 
 
-def save_capture(cap_dir, side, got, captured, goal, motors, intr_path, wlog):
+def settle_change(pre, got):
+    """Camera pose change from before to after the settle (None if no steady view before it)."""
+    if len(pre) < 2:
+        return None
+    a = mean_pose(pre)
+    b = mean_pose([g["s"] for g in got])
+    return dict(pre_rot_deg=round(rot_deg(a["R"], b["R"]), 4), pre_trans_mm=round(float(np.linalg.norm(a["c"] - b["c"]) * 1000), 3),
+                pre_enc=a["enc"].tolist())
+
+
+def save_capture(cap_dir, side, got, captured, goal, motors, intr_path, wlog, settle=None):
     E = np.array([g["s"]["enc"] for g in got])
     R0 = got[0]["est"]["R"]
     rot = max(rot_deg(R0, g["est"]["R"]) for g in got)
@@ -406,11 +461,13 @@ def save_capture(cap_dir, side, got, captured, goal, motors, intr_path, wlog):
         board=cp.CHARUCO, intrinsics_file=str(intr_path), image="wrist.png", image_is_frame=len(got) - 1,
         frames=[dict(t=g["t_frame"], ids=g["det"]["ids"], corners_px=g["det"]["corners_px"], rvec=g["est"]["rvec"],
                      tvec=g["est"]["tvec"], pnp_err_px=round(g["est"]["err"], 4)) for g in got],
-        steadiness=dict(rot_deg=round(rot, 4), trans_mm=round(trans, 3), min_corners=n, max_pnp_err_px=round(err, 4)))
+        steadiness=dict(rot_deg=round(rot, 4), trans_mm=round(trans, 3), min_corners=n, max_pnp_err_px=round(err, 4)),
+        settled=True, settle=settle)
     (d / "capture.json").write_text(json.dumps(rec, indent=1))
     captured.append(enc)
     wlog(dict(type="capture", dir=str(d), enc=enc.tolist(), rot_spread=rot, trans_spread=trans, n=n))
-    msg = f"saved {d.name}: {n} corners, spread {rot:.2f} deg / {trans:.2f} mm"
+    msg = f"saved {d.name}: {n} corners, spread {rot:.2f} deg / {trans:.2f} mm" + (
+        f"; settle moved {settle['pre_rot_deg']:.2f} deg / {settle['pre_trans_mm']:.1f} mm" if settle else "")
     print("  " + msg + " | " + coverage_text(captured))
     return msg
 

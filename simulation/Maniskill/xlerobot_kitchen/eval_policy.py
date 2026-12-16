@@ -50,7 +50,7 @@ class ActionMapper:
         out[0:5] = [self._rad(a, n) for n in self.arm1]
         out[5:10] = [self._rad(a, n) for n in self.arm2]
         for k, jaw in ((10, "Jaw"), (11, "Jaw_2")):
-            q = np.clip(a[self.idx[jaw]], 0, 100) / 100.0 * self.jm.jaw_open
+            q = self.jm.gripper_rad(self.jm.keys[self.idx[jaw]], np.clip(a[self.idx[jaw]], 0, 100))
             out[k] = np.clip(q, *self.jaw_range) / self.scale
         # pi05_xlerobot_kitchen predicts the 12 arm dims only (head/base come back as 0): keep the head still.
         for k, j in ((12, "head_pan_joint"), (13, "head_tilt_joint")):  # delta controller, +-0.1 rad/step
@@ -79,6 +79,7 @@ def main():
     import gymnasium as gym
     import xlerobot_kitchen  # noqa: F401
     from openpi_client import websocket_client_policy
+    from xlerobot_kitchen import robot as _robot
     from xlerobot_kitchen.kitchen_env import QPOS_NAMES
     from xlerobot_kitchen.to_lerobot import JointMap, encode_video, pick_render_devices
 
@@ -97,7 +98,7 @@ def main():
     for task in args.tasks:
         env = gym.make(task, sim_backend="cpu", obs_mode="rgb", control_mode="pd_joint_pos_dual_arm",
                        reconfiguration_freq=1, render_backend=device, max_episode_steps=args.max_steps,
-                       sensor_configs={c: dict(width=w, height=h) for c, (h, w) in sizes.items()})
+                       sensor_configs=_robot.sensor_overrides({c: (w, h) for c, (h, w) in sizes.items()}))
         u = env.unwrapped
         for k in range(args.episodes):
             seed = args.seed_start + k

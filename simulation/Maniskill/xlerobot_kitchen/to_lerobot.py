@@ -37,14 +37,35 @@ CODEBASE_VERSION = "v2.1"
 ROBOT_TYPE = "xlerobot"
 
 
+def _robot_mod():
+    from xlerobot_kitchen import robot
+
+    return robot
+
+
 # ------------------------------------------------------------------ joint mapping
+def default_joint_map() -> Path:
+    """joint_map_xle040.yaml (real XLeRobot 0.4.0 calibration) for XLE_HW=xle040, else the identity placeholder."""
+    return HERE / ("joint_map_xle040.yaml" if os.environ.get("XLE_HW") == "xle040" else "joint_map.yaml")
+
+
 class JointMap:
-    def __init__(self, path=HERE / "joint_map.yaml"):
+    def __init__(self, path=None):
+        path = path or default_joint_map()
+        self.path = str(path)
         cfg = yaml.safe_load(Path(path).read_text())
         self.keys = cfg["keys"]
         self.names = [k["key"] for k in self.keys]
         self.cameras = cfg["cameras"]
         self.jaw_open = float(cfg["jaw_open_rad"])
+
+    def gripper_value(self, spec, rad):
+        q0, q100 = spec.get("q0_rad", 0.0), spec.get("q100_rad", self.jaw_open)
+        return 100.0 * (rad - q0) / (q100 - q0)
+
+    def gripper_rad(self, spec, value):
+        q0, q100 = spec.get("q0_rad", 0.0), spec.get("q100_rad", self.jaw_open)
+        return q0 + value / 100.0 * (q100 - q0)
 
     def _joint(self, spec, rad):
         return spec["sign"] * (np.degrees(rad) - spec["offset_deg"])
@@ -77,7 +98,7 @@ class JointMap:
             if spec["kind"] == "joint":
                 out[i] = self._joint(spec, get(spec["sim"]))
             elif spec["kind"] == "gripper":
-                out[i] = np.clip(100.0 * get(spec["sim"]) / self.jaw_open, 0.0, 100.0)
+                out[i] = np.clip(self.gripper_value(spec, get(spec["sim"])), 0.0, 100.0)
             else:
                 out[i] = base[spec["sim"]]
         return out
@@ -188,7 +209,7 @@ def worker(args, jobs, task_index, queue, render_device):
             envs[ep["env_id"]] = gym.make(
                 ep["env_id"], sim_backend="cpu", obs_mode="rgb", control_mode="pd_joint_pos_dual_arm",
                 reconfiguration_freq=1, render_backend=render_device,
-                sensor_configs={cam: dict(width=w, height=h) for cam, (h, w) in sizes.items()})
+                sensor_configs=_robot_mod().sensor_overrides({cam: (w, h) for cam, (h, w) in sizes.items()}))
         env = envs[ep["env_id"]]
         u = env.unwrapped
         with h5py.File(ep["h5"], "r") as f:
@@ -258,7 +279,7 @@ def main():
     ap.add_argument("--wrist-height", type=int, default=240)
     ap.add_argument("--render-device", default="auto", help="auto | cpu | comma list of pci:<bus hex>, e.g. pci:43,pci:63")
     ap.add_argument("--render-gpus", type=int, default=2, help="with auto: number of idle GPUs to spread rendering over")
-    ap.add_argument("--joint-map", default=str(HERE / "joint_map.yaml"))
+    ap.add_argument("--joint-map", default=None, help="default: joint_map_xle040.yaml for XLE_HW=xle040, else joint_map.yaml")
     ap.add_argument("--max-episodes", type=int, default=None)
     ap.add_argument("--episodes-per-worker", type=int, default=8, help="worker processes are recycled after this")
     args = ap.parse_args()
@@ -290,9 +311,14 @@ def main():
     if bad:
         raise SystemExit(f"episodes were collected with work_height {bad}, this process has {WORK_HEIGHT} "
                          "(set XLE_WORK_HEIGHT like for collect.py)")
-    render = dict(hw_profile=_robot.HW, arms=_robot.ARMS, work_height=WORK_HEIGHT, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
-                  wrist_fovy_deg=_robot.XlerobotFront.WRIST_FOVY_DEG if _robot.V040_LOOK else None,
-                  head_fovy_deg=_robot.XlerobotFront.HEAD_FOVY_DEG if _robot.V040_LOOK else 91.67,
+    render = dict(hw_profile=_robot.HW, arms=_robot.ARMS, work_height=WORK_HEIGHT,
+                  joint_map=Path(args.joint_map or default_joint_map()).name,
+                  calibration=_robot.CALIBRATION_FILE if _robot.HW == "xle040" else None, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
+                  wrist_fovy_deg=((round(float(np.degrees(_robot.calibrated_fovy("fetch_left_arm_camera"))), 2),
+                                   round(float(np.degrees(_robot.calibrated_fovy("fetch_right_arm_camera"))), 2))
+                                  if _robot.HW == "xle040" else (_robot.XlerobotFront.WRIST_FOVY_DEG if _robot.V040_LOOK else None)),
+                  head_fovy_deg=(round(float(np.degrees(_robot.calibrated_fovy("fetch_head"))), 2) if _robot.HW == "xle040"
+                                 else (_robot.XlerobotFront.HEAD_FOVY_DEG if _robot.V040_LOOK else 91.67)),
                   wrist_optical_centre_m=_robot.WRIST_LENS_FRONT if _robot.V040_LOOK else None)
     (out / ".progress").mkdir(parents=True, exist_ok=True)
     prof = out / ".progress" / "render.json"

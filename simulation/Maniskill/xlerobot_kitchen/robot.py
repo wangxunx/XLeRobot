@@ -169,25 +169,75 @@ class XlerobotFront(Xlerobot):
         h = np.radians(self.WRIST_CAMERA_ROLL_DEG) / 2
         for c in cfgs:
             if c.uid == "fetch_head" and V040_LOOK:
-                c.fov = np.radians(self.HEAD_FOVY_DEG)
+                c.fov = np.radians(self.HEAD_FOVY_DEG) if HW != "xle040" else calibrated_fovy("fetch_head")
             if c.uid not in self.WRIST_CAMERAS:
                 continue
             if V040_LOOK:
                 c.entity_uid = {"fetch_right_arm_camera": "Fixed_Jaw", "fetch_left_arm_camera": "Fixed_Jaw_2"}[c.uid]
-                c.pose = Pose.create_from_pq(*official_wrist_camera_pose())
-                c.fov = np.radians(self.WRIST_FOVY_DEG)
+                c.pose = Pose.create_from_pq(*official_wrist_camera_pose(c.uid if HW == "xle040" else None))
+                c.fov = np.radians(self.WRIST_FOVY_DEG) if HW != "xle040" else calibrated_fovy(c.uid)
             else:
                 c.pose = Pose.create_from_pq([0.0, 0.0, 0.0], [np.cos(h), np.sin(h), 0.0, 0.0])
         return cfgs
 
 
-def official_wrist_camera_pose():
+# ---- real-robot camera calibration (XLE_HW=xle040), realcheck/charuco/make_calibration.py
+CALIBRATION_FILE = "assets/xle040_calibration.json"
+SENSOR_TO_CAL = {"fetch_head": "head", "fetch_left_arm_camera": "left_wrist", "fetch_right_arm_camera": "right_wrist"}
+_calibration = None
+
+
+def calibration() -> dict:
+    global _calibration
+    if _calibration is None:
+        _calibration = json.loads((HERE / CALIBRATION_FILE).read_text())
+    return _calibration
+
+
+def calibrated_K(uid: str, width: int, height: int) -> np.ndarray:
+    """Calibrated pinhole intrinsics of a real camera (measured at 640x480), scaled to width x height."""
+    cal = calibration()
+    W, H = cal["image_size"]
+    K = np.array(cal["intrinsics"][SENSOR_TO_CAL[uid]]["K"], dtype=np.float64)
+    S = np.diag([width / W, height / H, 1.0])
+    K = S @ K
+    K[0, 2] += 0.5 * (width / W - 1)  # pixel-centre convention
+    K[1, 2] += 0.5 * (height / H - 1)
+    return K
+
+
+def calibrated_fovy(uid: str) -> float:
+    cal = calibration()
+    W, H = cal["image_size"]
+    return float(2 * np.arctan(H / 2 / calibrated_K(uid, W, H)[1, 1]))
+
+
+def sensor_overrides(sizes: dict) -> dict:
+    """gym.make(sensor_configs=...) for {uid: (width, height)}: with XLE_HW=xle040 the cameras get the full
+    calibrated intrinsics (focal + principal point) at that resolution; otherwise only the size."""
+    out = {}
+    for uid, (w, h) in sizes.items():
+        out[uid] = dict(width=w, height=h)
+        if HW == "xle040" and uid in SENSOR_TO_CAL:
+            out[uid].update(intrinsic=calibrated_K(uid, w, h), fov=None)
+    return out
+
+
+def official_wrist_camera_pose(uid: str | None = None):
     """(position, quaternion wxyz) of the wrist camera in the Fixed_Jaw frame, SAPIEN camera axes
-    (x forward, y left, z up). Same pose for both arms (identical arm copies)."""
+    (x forward, y left, z up). Official SO-101 Hex-Nut mount; with ``uid`` (XLE_HW=xle040) plus that real
+    camera's mount correction (finger-silhouette fit, OpenCV camera frame)."""
+    from scipy.spatial.transform import Rotation
     from transforms3d.quaternions import mat2quat
 
     t = T_FIXEDJAW_GRIPPERLINK @ T_GRIPPERLINK_MOUNT @ T_MOUNT_CAMERA
     t[:3, 3] += WRIST_LENS_FRONT * t[:3, 2]  # render from the lens front, not inside the camera body
+    if uid is not None:
+        corr = calibration()["wrist_mount_correction"][SENSOR_TO_CAL[uid]]
+        C = np.eye(4)
+        C[:3, :3] = Rotation.from_rotvec(corr["rotvec"]).as_matrix()
+        C[:3, 3] = corr["trans_m"]
+        t = t @ C
     r_cv = t[:3, :3]
     r_sapien = np.stack([r_cv[:, 2], -r_cv[:, 0], -r_cv[:, 1]], axis=1)
     return t[:3, 3].tolist(), mat2quat(r_sapien).tolist()

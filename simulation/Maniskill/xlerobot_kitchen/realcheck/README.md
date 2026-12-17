@@ -16,3 +16,11 @@ Result 2026-12-15 (dirs pan -1, others +1 w.r.t. so101_new_calib): zeros right/l
 pan 2029/2029, lift 2378/2392, elbow 1939/1843, wrist_flex 2083/1958, wrist_roll 3070/3087; pan axes at
 x ~0.08-0.09, y +-0.105 (sim stock: 0.110, +-0.133). Residuals 2-30 mm, ~1 deg. Right arm has a single
 usable view: more right-arm captures + tape measurements of the pan-axis positions are needed.
+
+## pi0.5 on the real robot (`robot_side/run_pi05.py`)
+
+Client for an openpi websocket server running `pi05_xlerobot_kitchen_v6` (HF `wangxun1010/pi05_xlerobot_kitchen_v6`,
+patch `openpi_xlerobot.patch` in that repo). Reads raw ticks and converts them exactly like `joint_map_xle040.yaml`
+(degrees from the calibration mid-range, grippers 0..100), resizes the 640x480 cameras to the training sizes, drives
+only the `--arm` arm. Order: `--goto-start` (training start pose), dry run (default), `--execute` [`--async`].
+Needs `openpi-client` (openpi/packages/openpi-client) in the robot's Python env. Logs go to `robot_side/pi05_runs/`.

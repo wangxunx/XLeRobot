@@ -88,9 +88,41 @@ ARM_MOUNT = {
 }
 
 
+# Fin-ray fingers (XLeRobot 0.4.0), opt-in (agent ``xlerobot_front_finray``; the office tasks use it by
+# default, the kitchen keeps ``xlerobot_front``). The stock model keeps the rigid SO-101 jaw collisions
+# under the fin-ray visuals: a held 1.5 cm marker touched the rigid moving jaw while the visible fin-ray
+# finger stood ~9 mm off it, and at the stock closed limit (Jaw = 0) the fin-ray fingers are still 18 mm
+# apart, while the real fingers close flat on each other. With finray=True the finger collisions are the
+# convex hulls of the fin-ray finger meshes (assets/gripper_v040/*_finger_v040_hull.stl; the jaw bodies
+# keep the stock part1 hulls) and the jaw may close until the hulls touch (-0.255 rad -> limit -0.26).
+FINRAY_JAW_LOWER = -0.26
+
+
+def _finray_collisions(src: str) -> str:
+    def mesh_block(fn):
+        return (r'\s*<collision>\s*<origin[^>]*/>\s*<geometry>\s*<mesh\s*filename="' + re.escape(fn)
+                + r'"\s*/>\s*</geometry>\s*</collision>')
+    hull = ('\n    <collision><origin xyz="0 0 0" rpy="0 0 0"/><geometry><mesh filename="meshes_v040/{}"/></geometry>'
+            '</collision>')
+    src, n = re.subn(mesh_block("meshes/Fixed_Jaw_part2.ply"), hull.format("fixed_finger_v040_hull.stl"), src)
+    assert n == 2, n
+    src, n = re.subn(mesh_block("meshes/Moving_Jaw_part2.ply"), hull.format("moving_finger_v040_hull.stl"), src)
+    assert n == 2, n
+    src, n = re.subn(mesh_block("meshes/Moving_Jaw_part3.ply"), "", src)
+    assert n == 2, n
+    for jaw in ("Jaw", "Jaw_2"):
+        src, n = re.subn(rf'(<joint name="{jaw}" type="revolute">.*?<limit\s+lower=")([^"]*)(")',
+                         lambda m: m.group(1) + f"{FINRAY_JAW_LOWER:g}" + m.group(3), src, count=1, flags=re.S)
+        assert n == 1, jaw
+    return src
+
+
 def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripper: str = GRIPPER,
-                     arms: str = ARMS, profile: str = HW) -> str:
+                     arms: str = ARMS, profile: str = HW, finray: bool = False) -> str:
     out_dir = out_dir or (GEN_DIR if profile == "legacy" else GEN_DIR.with_name(f"xlerobot_front_{profile}"))
+    if finray:
+        assert gripper == "v040", "fin-ray collisions need the v040 gripper (XLE_HW=v040 / xle040)"
+        out_dir = out_dir.with_name(out_dir.name + "_finray")
     src = (STOCK_DIR / "xlerobot.urdf").read_text()
     for old, new in GRIPPER_VISUALS[gripper].items():
         assert src.count(f'filename="{old}"') == 2, old  # one per arm
@@ -115,6 +147,8 @@ def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripp
         from .so101_arms import replace_arms
 
         src = replace_arms(src, SO101_PAN_AXES, T_FIXEDJAW_GRIPPERLINK, materials={"3d_printed": "white", "sts3215": "motor"})
+    if finray:
+        src = _finray_collisions(src)
     out_dir.mkdir(parents=True, exist_ok=True)
     urdf = out_dir / "xlerobot_front.urdf"
     # many worker processes import this concurrently: write atomically and only on change,
@@ -253,3 +287,12 @@ def official_wrist_camera_pose(uid: str | None = None):
     r_cv = t[:3, :3]
     r_sapien = np.stack([r_cv[:, 2], -r_cv[:, 0], -r_cv[:, 1]], axis=1)
     return t[:3, 3].tolist(), mat2quat(r_sapien).tolist()
+
+
+@register_agent(asset_download_ids=["xlerobot"])
+class XlerobotFrontFinray(XlerobotFront):
+    """``xlerobot_front`` with fin-ray finger collisions and the wider jaw range (see build_front_urdf)."""
+
+    uid = "xlerobot_front_finray"
+    urdf_path = build_front_urdf(finray=True) if (STOCK_DIR / "xlerobot.urdf").exists() and GRIPPER == "v040" else ""
+    jaw_lower = FINRAY_JAW_LOWER

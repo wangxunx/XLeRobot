@@ -25,7 +25,7 @@ from mani_skill.utils.structs.pose import Pose
 from .geometry import raycast, yaw_of, yaw_quat
 
 ROBOT_UID = "xlerobot_front"  # default: front-mount arms (matches the real robot)
-XLE_UIDS = ("xlerobot_front", "xlerobot")
+XLE_UIDS = ("xlerobot_front", "xlerobot", "xlerobot_front_finray")
 # Initial guess (robot origin -> counter front edge); refined per scene by raycast.
 for _uid in XLE_UIDS:
     rc_sb.ROBOT_FRONT_FACING_SIZE.setdefault(_uid, 0.45)

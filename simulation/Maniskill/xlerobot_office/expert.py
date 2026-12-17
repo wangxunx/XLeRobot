@@ -34,6 +34,7 @@ from xlerobot_kitchen.ik import FINGER_TIP_Y, tcp_for_width, tool_pose, top_down
 from xlerobot_kitchen.kitchen_env import CONTROL_FREQ, QIDX
 
 JAW = {"right": QIDX["Jaw"], "left": QIDX["Jaw_2"]}
+FINRAY_TIP_Y = -0.110  # fixed fin-ray finger tip in the Fixed_Jaw frame (hull; stock rigid jaw: -0.106)
 
 
 @dataclass
@@ -43,7 +44,7 @@ class HandoverConfig:
     min_segment_steps: int = 8
     pause_max: int = 5
     jaw_open: float = 1.7
-    jaw_closed: float = 0.0
+    jaw_closed: float | None = None  # None: the agent's lower jaw limit (fin-ray agent: -0.26 rad)
     close_steps: int = 12
     open_steps: int = 10
     grip_settle_steps: int = 8
@@ -67,6 +68,7 @@ class HandoverConfig:
     stick_recv_margin: float = 0.012  # receiver: fixed pad 12 mm from the stick (4 mm: arm tracking error knocked it)
     recv_pitches: tuple = (25, 20, 30, 15, 35, 10, 5, 0)
     release_clear: float = 0.015  # object bottom above the box rim at release
+    recv_depth: float = 0.090  # receiver TCP depth (flat objects); fin-ray sweep on 24 box seeds: 0.072 5, 0.077 8, 0.082 7, 0.090 10
     pos_noise: float = 0.003
     final_settle_steps: int = 45  # a dropped stick keeps rocking in the cup for ~1 s
     handover_tries: int = 6  # handover points sampled before giving up
@@ -228,6 +230,9 @@ class ScriptedHandover:
         self.max_steps, self.steps, self.info = max_steps, 0, {}
         cfg, rng = self.cfg, self.rng
         self.speed = cfg.max_joint_speed * rng.uniform(*cfg.speed_range) / CONTROL_FREQ
+        if cfg.jaw_closed is None:
+            cfg.jaw_closed = float(getattr(self.u.agent, "jaw_lower", 0.0))
+        self.finger_tip = FINRAY_TIP_Y if getattr(self.u.agent, "jaw_lower", 0.0) < 0 else FINGER_TIP_Y
         self.q_cmd = self.qpos()
         self.q_home = self.q_cmd.copy()
         try:
@@ -269,7 +274,7 @@ class ScriptedHandover:
         _, yaw_r = u._robot_frame()
         y_dir = np.array([-np.sin(yaw_r), np.cos(yaw_r), 0.0]) * s  # robot +s*y in world
         zt = min(H / 2, 0.045)
-        depth = max(0.082, -FINGER_TIP_Y - (zt - cfg.tip_clear))
+        depth = max(0.082, -self.finger_tip - (zt - cfg.tip_clear))
         tcp_g = tcp_for_width(W, 0.004, depth)
         hcs = []
         for _ in range(cfg.handover_tries):
@@ -323,7 +328,7 @@ class ScriptedHandover:
         c2, ax2, _ = self.obj_centre_axis()
         e2 = 1.0 if ax2 @ y_dir >= 0 else -1.0  # +e2*ax2 points to the giver
         r = c2 - e2 * d * ax2 + noise() * [1, 1, 0]
-        tcp_r = tcp_for_width(W, 0.004, 0.082)
+        tcp_r = tcp_for_width(W, 0.004, cfg.recv_depth)
         yaw_rc = np.arctan2(ax2[1], ax2[0]) + np.pi / 2
         q_cur = self.q_cmd.copy()
         qr, yaw_r_g = self.solve_td(Rv, r, yaw_rc, tcp_r, q_cur)

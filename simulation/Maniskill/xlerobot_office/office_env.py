@@ -34,7 +34,7 @@ from transforms3d.quaternions import mat2quat
 
 from xlerobot_kitchen import kitchen_env as K
 from xlerobot_kitchen.geometry import yaw_quat
-from xlerobot_kitchen.scene_builder import CART_CLEARANCE, CART_FRONT_X, ROBOT_UID, XLE_UIDS
+from xlerobot_kitchen.scene_builder import CART_CLEARANCE, CART_FRONT_X, XLE_UIDS
 
 HERE = Path(__file__).resolve().parent
 FRAME = json.loads((HERE / "assets/office_frame.json").read_text())
@@ -48,6 +48,9 @@ DESK_THICKNESS = 0.03
 #   240 Hz, 30 position / 4 velocity iterations, 2.8 N*m: 10/10 held, tilt <= 17 deg
 SIM_FREQ = 240
 SCENE_CONFIG = SceneConfig(solver_position_iterations=30, solver_velocity_iterations=4)
+# Robot: fin-ray finger collisions + wider jaw range (xlerobot_kitchen.robot.XlerobotFrontFinray) unless
+# XLE_OFFICE_FINRAY=0 (stock rigid SO-101 jaw collisions, as in the kitchen datasets).
+ROBOT_UID = "xlerobot_front" if os.environ.get("XLE_OFFICE_FINRAY", "1") == "0" else "xlerobot_front_finray"
 # group-2 collision bit shared by the floor, the desk and the robot cart: the cart is moved by virtual
 # root joints and must not touch them (as with the RoboCasa fixtures in the kitchen)
 STATIC_BIT = 30

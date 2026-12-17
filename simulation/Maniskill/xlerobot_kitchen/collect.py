@@ -88,7 +88,7 @@ def physics_glitch(states, actions=None) -> str | None:
     if actions is not None and len(actions) > 3:
         from xlerobot_kitchen.kitchen_env import ARM1, ARM2, QPOS_NAMES
 
-        rob = st["articulations"]["xlerobot_front"]
+        rob = next(v for k, v in st["articulations"].items() if k.startswith("xlerobot"))
         qi = [QPOS_NAMES.index(n) for n in ARM1 + ARM2]
         q = rob[:, 13:13 + len(QPOS_NAMES)][:, qi]
         a = np.asarray(actions)[:, :10]  # pd_joint_pos_dual_arm: absolute arm targets (rad), arm1 then arm2

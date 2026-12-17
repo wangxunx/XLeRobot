@@ -291,13 +291,14 @@ class XLeRobotKitchenEnv(RoboCasaKitchenEnv):
         a = np.zeros(16, dtype=np.float32)
         a[0:5] = q[[QIDX[n] for n in ARM1]]
         a[5:10] = q[[QIDX[n] for n in ARM2]]
-        a[10] = np.clip(q[QIDX["Jaw"]], *JAW_RANGE) / GRIPPER_ACTION_SCALE
-        a[11] = np.clip(q[QIDX["Jaw_2"]], *JAW_RANGE) / GRIPPER_ACTION_SCALE
+        jaw_lo = getattr(self.agent, "jaw_lower", JAW_RANGE[0])  # fin-ray agent closes further
+        a[10] = np.clip(q[QIDX["Jaw"]], jaw_lo, JAW_RANGE[1]) / GRIPPER_ACTION_SCALE
+        a[11] = np.clip(q[QIDX["Jaw_2"]], jaw_lo, JAW_RANGE[1]) / GRIPPER_ACTION_SCALE
         return a
 
     def start_qpos(self) -> np.ndarray:
         q = np.array(self.agent.keyframes["rest"].qpos, dtype=np.float32).copy()
-        if self.robot_uids == "xlerobot_front":
+        if self.robot_uids in ("xlerobot_front", "xlerobot_front_finray"):
             for name, v in ready_arms(self.work_height).items():
                 q[QIDX[name]] = v
             q[QIDX["Jaw"]] = q[QIDX["Jaw_2"]] = 0.0

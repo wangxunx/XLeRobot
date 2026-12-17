@@ -169,14 +169,14 @@ class XlerobotFront(Xlerobot):
         h = np.radians(self.WRIST_CAMERA_ROLL_DEG) / 2
         for c in cfgs:
             if c.uid == "fetch_head" and V040_LOOK:
-                c.fov = np.radians(self.HEAD_FOVY_DEG) if HW != "xle040" else calibrated_fovy("fetch_head")
+                c.fov = calibrated_fovy("fetch_head") if USE_CALIBRATION else np.radians(self.HEAD_FOVY_DEG)
             if c.uid not in self.WRIST_CAMERAS:
                 continue
             if V040_LOOK:
                 c.entity_uid = {"fetch_right_arm_camera": "Fixed_Jaw", "fetch_left_arm_camera": "Fixed_Jaw_2"}[c.uid]
-                c.pose = Pose.create_from_pq(*official_wrist_camera_pose(c.uid if HW == "xle040" else None))
-                c.fov = np.radians(self.WRIST_FOVY_DEG) if HW != "xle040" else calibrated_fovy(c.uid)
-                if HW == "xle040":  # keep the camera's own housing out of view (hand-eye lens position)
+                c.pose = Pose.create_from_pq(*official_wrist_camera_pose(c.uid if USE_CALIBRATION else None))
+                c.fov = calibrated_fovy(c.uid) if USE_CALIBRATION else np.radians(self.WRIST_FOVY_DEG)
+                if USE_CALIBRATION:  # keep the camera's own housing out of view (hand-eye lens position)
                     c.near = calibration().get("wrist_near_m", c.near)
             else:
                 c.pose = Pose.create_from_pq([0.0, 0.0, 0.0], [np.cos(h), np.sin(h), 0.0, 0.0])
@@ -187,8 +187,13 @@ class XlerobotFront(Xlerobot):
 # XLE_CALIB selects the calibration generation: unset = option A (2026-12-16; datasets v6 were converted with
 # it), "planb" = base-anchored hand-eye calibration (2026-12-17, realcheck/CALIBRATION_CN.md section 7).
 # The matching joint map is chosen the same way (to_lerobot.default_joint_map).
+# "none" = no real-robot calibration at all (office scene): nominal camera models only - official SO-101
+# wrist mount, ideal pinhole with the module's vertical FOV (HEAD_FOVY_DEG / WRIST_FOVY_DEG), centred
+# principal point; to_lerobot then needs an explicit --joint-map.
 CALIB = os.environ.get("XLE_CALIB", "")
-CALIBRATION_FILE = {"": "assets/xle040_calibration.json", "planb": "assets/xle040_calibration_planb.json"}[CALIB]
+CALIBRATION_FILE = {"": "assets/xle040_calibration.json", "planb": "assets/xle040_calibration_planb.json",
+                    "none": None}[CALIB]
+USE_CALIBRATION = HW == "xle040" and CALIBRATION_FILE is not None
 SENSOR_TO_CAL = {"fetch_head": "head", "fetch_left_arm_camera": "left_wrist", "fetch_right_arm_camera": "right_wrist"}
 _calibration = None
 
@@ -220,11 +225,12 @@ def calibrated_fovy(uid: str) -> float:
 
 def sensor_overrides(sizes: dict) -> dict:
     """gym.make(sensor_configs=...) for {uid: (width, height)}: with XLE_HW=xle040 the cameras get the full
-    calibrated intrinsics (focal + principal point) at that resolution; otherwise only the size."""
+    calibrated intrinsics (focal + principal point) at that resolution (unless XLE_CALIB=none); otherwise
+    only the size."""
     out = {}
     for uid, (w, h) in sizes.items():
         out[uid] = dict(width=w, height=h)
-        if HW == "xle040" and uid in SENSOR_TO_CAL:
+        if USE_CALIBRATION and uid in SENSOR_TO_CAL:
             out[uid].update(intrinsic=calibrated_K(uid, w, h), fov=None)
     return out
 

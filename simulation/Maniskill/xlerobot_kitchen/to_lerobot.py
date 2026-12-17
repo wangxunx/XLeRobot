@@ -46,7 +46,10 @@ def _robot_mod():
 # ------------------------------------------------------------------ joint mapping
 def default_joint_map() -> Path:
     """joint_map_xle040.yaml (real XLeRobot 0.4.0 calibration, option A) for XLE_HW=xle040 -
-    joint_map_xle040_planb.yaml with XLE_CALIB=planb - else the identity placeholder."""
+    joint_map_xle040_planb.yaml with XLE_CALIB=planb - else the identity placeholder.
+    XLE_CALIB=none (no real-robot calibration) has no default: pass --joint-map explicitly."""
+    if os.environ.get("XLE_CALIB") == "none":
+        raise SystemExit("XLE_CALIB=none: no calibrated joint map - pass --joint-map")
     if os.environ.get("XLE_HW") != "xle040":
         return HERE / "joint_map.yaml"
     return HERE / ("joint_map_xle040_planb.yaml" if os.environ.get("XLE_CALIB") == "planb" else "joint_map_xle040.yaml")
@@ -316,11 +319,11 @@ def main():
                          "(set XLE_WORK_HEIGHT like for collect.py)")
     render = dict(hw_profile=_robot.HW, arms=_robot.ARMS, work_height=WORK_HEIGHT,
                   joint_map=Path(args.joint_map or default_joint_map()).name,
-                  calibration=_robot.CALIBRATION_FILE if _robot.HW == "xle040" else None, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
+                  calibration=_robot.CALIBRATION_FILE if _robot.USE_CALIBRATION else None, head=[args.width, args.height], wrist=[args.wrist_width, args.wrist_height],
                   wrist_fovy_deg=((round(float(np.degrees(_robot.calibrated_fovy("fetch_left_arm_camera"))), 2),
                                    round(float(np.degrees(_robot.calibrated_fovy("fetch_right_arm_camera"))), 2))
-                                  if _robot.HW == "xle040" else (_robot.XlerobotFront.WRIST_FOVY_DEG if _robot.V040_LOOK else None)),
-                  head_fovy_deg=(round(float(np.degrees(_robot.calibrated_fovy("fetch_head"))), 2) if _robot.HW == "xle040"
+                                  if _robot.USE_CALIBRATION else (_robot.XlerobotFront.WRIST_FOVY_DEG if _robot.V040_LOOK else None)),
+                  head_fovy_deg=(round(float(np.degrees(_robot.calibrated_fovy("fetch_head"))), 2) if _robot.USE_CALIBRATION
                                  else (_robot.XlerobotFront.HEAD_FOVY_DEG if _robot.V040_LOOK else 91.67)),
                   wrist_optical_centre_m=_robot.WRIST_LENS_FRONT if _robot.V040_LOOK else None)
     (out / ".progress").mkdir(parents=True, exist_ok=True)

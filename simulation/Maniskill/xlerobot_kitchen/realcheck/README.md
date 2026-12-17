@@ -1,5 +1,7 @@
 # Real-vs-sim check (XLeRobot 0.4.0)
 
+For the next hardware session, start with the [Plan C calibration guide (中文)](CALIBRATION_PLAN_C_CN.md). The [A/B calibration notes (中文)](CALIBRATION_CN.md) describe the existing tools and results.
+
 Captures: `xle_sim_compare/` (capture_pose.py on the robot: 3 poses x {head, left_wrist, right_wrist}
 640x480 + raw joint ticks, scene.json with desk / checkerboard placement).
 

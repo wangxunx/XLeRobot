@@ -1,0 +1,152 @@
+"""XLeRobot at the work desk of the reconstructed office (ManiSkill, CPU sim backend).
+
+World frame (assets/office_frame.json, scripts/fit_office_frame.py): origin on the floor below the middle
+of the desk front edge, +x into the desk, +z up. Physics only needs the floor (z = 0) and the desk top
+(a box, top at ``desk.height``); the reconstruction is appearance only:
+
+  background="mesh"  office_mesh.glb as a visual (previews, debugging)
+  background=None    floor / desk boxes rendered plainly; the 3DGS office is composited in afterwards
+                     (gs/ compositing at dataset conversion)
+
+``XLeOffice-Empty-v1`` is the bare scene (robot parked at the desk, no task objects). The robot model,
+controller, ready pose and helper methods are the kitchen pipeline's (xlerobot_kitchen), with the
+nominal (uncalibrated) camera models: run with XLE_HW=xle040 XLE_CALIB=none.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import sapien
+import torch
+from mani_skill.envs.sapien_env import BaseEnv
+from mani_skill.sensors.camera import CameraConfig
+from mani_skill.utils import sapien_utils
+from mani_skill.utils.registration import register_env
+from mani_skill.utils.structs.pose import Pose
+from mani_skill.utils.structs.types import SimConfig
+from transforms3d.quaternions import mat2quat
+
+from xlerobot_kitchen import kitchen_env as K
+from xlerobot_kitchen.geometry import yaw_quat
+from xlerobot_kitchen.scene_builder import CART_CLEARANCE, CART_FRONT_X, ROBOT_UID, XLE_UIDS
+
+HERE = Path(__file__).resolve().parent
+FRAME = json.loads((HERE / "assets/office_frame.json").read_text())
+ASSET_DIR = Path(os.environ.get("XLE_OFFICE_ASSETS", "~/project/xle_office_assets/hf")).expanduser()
+DESK = FRAME["desk"]
+DESK_THICKNESS = 0.03
+# group-2 collision bit shared by the floor, the desk and the robot cart: the cart is moved by virtual
+# root joints and must not touch them (as with the RoboCasa fixtures in the kitchen)
+STATIC_BIT = 30
+
+
+def gltf_to_world_pose() -> tuple[sapien.Pose, float]:
+    """(pose, uniform scale) placing office_mesh.glb / the SPZ in the world frame."""
+    R = np.array(FRAME["R"])
+    return sapien.Pose(p=np.array(FRAME["t"]), q=mat2quat(R)), float(FRAME["scale"])
+
+
+@register_env("XLeOffice-Empty-v1", max_episode_steps=600, asset_download_ids=["xlerobot"])
+class XLeRobotOfficeEnv(BaseEnv):
+    SUPPORTED_ROBOTS = list(XLE_UIDS)
+    SUPPORTED_REWARD_MODES = ["none", "sparse"]
+
+    # robot base y (along the desk): the reconstruction's robot zone (office_clearance) is centred here
+    ROBOT_Y = 0.5 * (FRAME["robot_zone"]["y"][0] + FRAME["robot_zone"]["y"][1])
+
+    def __init__(self, *args, robot_uids=ROBOT_UID, robot_pose_jitter=(0.02, np.deg2rad(3.0)), robot_y_range=0.08,
+                 head_tilt=0.8, background: str | None = "mesh", **kwargs):
+        self.robot_pose_jitter = robot_pose_jitter
+        self.robot_y_range = robot_y_range
+        self.work_height = DESK["height"]
+        self.head_tilt = head_tilt
+        self.background = background
+        self.desk_top_z = DESK["height"]
+        super().__init__(*args, robot_uids=robot_uids, **kwargs)
+
+    # ---- config ------------------------------------------------------------------------------
+    @property
+    def _default_sim_config(self):
+        return SimConfig(spacing=8, sim_freq=K.SIM_FREQ, control_freq=K.CONTROL_FREQ)
+
+    @property
+    def _default_sensor_configs(self):
+        return []  # robot cameras (fetch_head / fetch_*_arm_camera) come from the agent
+
+    @property
+    def _default_human_render_camera_configs(self):
+        pose = sapien_utils.look_at([-0.35, 0.75, 1.45], [0.32, 0.0, 0.95])
+        return CameraConfig("render_camera", pose, 640, 480, np.deg2rad(60), 0.01, 100, mount=self.agent.base_link)
+
+    # ---- scene -------------------------------------------------------------------------------
+    def _load_agent(self, options: dict):
+        super()._load_agent(options, sapien.Pose(p=[-1.0, 0.0, 0.0]))
+
+    def _load_scene(self, options: dict):
+        plain = self.background is None
+        b = self.scene.create_actor_builder()
+        b.add_box_collision(sapien.Pose([0, 0, -0.05]), half_size=[5, 5, 0.05])
+        if plain:
+            b.add_box_visual(sapien.Pose([0, 0, -0.05]), half_size=[5, 5, 0.05], material=sapien.render.RenderMaterial(base_color=[0.35, 0.35, 0.37, 1]))
+        b.initial_pose = sapien.Pose()
+        self.floor = b.build_static(name="floor")
+
+        d = DESK
+        hx, hy, hz = d["depth"] / 2, (d["y_max"] - d["y_min"]) / 2, DESK_THICKNESS / 2
+        top = sapien.Pose([hx, 0.5 * (d["y_max"] + d["y_min"]), d["height"] - hz])
+        b = self.scene.create_actor_builder()
+        b.add_box_collision(top, half_size=[hx, hy, hz], material=sapien.physx.PhysxMaterial(0.8, 0.8, 0.0))
+        if plain:
+            b.add_box_visual(top, half_size=[hx, hy, hz], material=sapien.render.RenderMaterial(base_color=[0.22, 0.22, 0.24, 1]))
+        b.initial_pose = sapien.Pose()
+        self.desk = b.build_static(name="desk")
+
+        if self.background == "mesh":
+            pose, s = gltf_to_world_pose()
+            b = self.scene.create_actor_builder()
+            b.add_visual_from_file(str(ASSET_DIR / "office_mesh.glb"), pose=pose, scale=[s, s, s])
+            b.initial_pose = sapien.Pose()
+            self.office_visual = b.build_static(name="office_mesh")
+
+        for actor in (self.floor, self.desk):
+            actor.set_collision_group_bit(group=2, bit_idx=STATIC_BIT, bit=1)
+        for name in ("base_link", "top_base_link"):
+            link = next(l for l in self.agent.robot.get_links() if l.name == name)
+            link.set_collision_group_bit(group=2, bit_idx=STATIC_BIT, bit=1)
+
+    # ---- episode -----------------------------------------------------------------------------
+    def robot_nominal_xy(self) -> np.ndarray:
+        """Cart front CART_CLEARANCE before the desk front edge (x = 0), facing +x."""
+        return np.array([-(CART_FRONT_X + CART_CLEARANCE), self.ROBOT_Y])
+
+    def _initialize_episode(self, env_idx, options: dict):
+        with torch.device(self.device):
+            rng = self._episode_rng
+            self.agent.robot.set_qpos(torch.as_tensor(self.start_qpos(), dtype=torch.float32))
+            jit_xy, jit_yaw = self.robot_pose_jitter
+            xy = self.robot_nominal_xy() + [-abs(rng.uniform(0, jit_xy)), rng.uniform(-self.robot_y_range, self.robot_y_range)]
+            p = torch.tensor([[xy[0], xy[1], 0.0]], dtype=torch.float32)
+            q = torch.tensor(np.array([yaw_quat(rng.uniform(-jit_yaw, jit_yaw))]), dtype=torch.float32)
+            self.agent.robot.set_pose(Pose.create_from_pq(p=p, q=q))
+        for name in K.BASE_JOINTS:
+            self.agent.robot.active_joints_map[name].set_drive_properties(
+                stiffness=0.0, damping=K.BASE_DRIVE_DAMPING, force_limit=K.BASE_DRIVE_FORCE)
+        for name in ("Jaw", "Jaw_2"):
+            self.agent.robot.active_joints_map[name].set_drive_properties(**K.JAW_DRIVE)
+
+    # kitchen helpers that only depend on the robot (plain functions, shared unchanged)
+    start_qpos = K.XLeRobotKitchenEnv.start_qpos
+    hold_action = K.XLeRobotKitchenEnv.hold_action
+    grasped_by = K.XLeRobotKitchenEnv.grasped_by
+    pinned_physics_steps = K.XLeRobotKitchenEnv.pinned_physics_steps
+    robot_clear = K.XLeRobotKitchenEnv.robot_clear
+
+    def evaluate(self):
+        return {}
+
+    def _get_obs_extra(self, info: dict):
+        return dict()

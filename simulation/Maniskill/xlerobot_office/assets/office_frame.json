@@ -1,0 +1,67 @@
+{
+  "note": "world = scale * R @ p_gltf + t  (p_gltf: office_*.spz / office_mesh.glb coordinates)",
+  "scale": 1.1361136071859326,
+  "R": [
+    [
+      -0.52051318,
+      0.09140434,
+      -0.84894716
+    ],
+    [
+      -0.85019539,
+      0.03645534,
+      0.52520358
+    ],
+    [
+      0.07895455,
+      0.99514635,
+      0.05873607
+    ]
+  ],
+  "t": [
+    -0.534053,
+    0.391575,
+    -0.288947
+  ],
+  "desk": {
+    "height": 0.75,
+    "depth": 0.6056,
+    "y_min": -0.7451,
+    "y_max": 0.7451
+  },
+  "robot_zone": {
+    "x": [
+      -1.485,
+      0.146
+    ],
+    "y": [
+      -0.685,
+      0.505
+    ],
+    "z_max": 0.944,
+    "n": 135938
+  },
+  "diagnostics": {
+    "desk_tilt_deg": 5.647,
+    "desk_height_recon": 0.6601,
+    "floor_patches": {
+      "front": {
+        "z": 0.27667848323845423,
+        "tilt_deg": 3.288125322690963,
+        "n": 19102,
+        "inliers": 6549
+      },
+      "under_desk": {
+        "z": 0.23197960212044189,
+        "tilt_deg": 3.7539944714661395,
+        "n": 4563,
+        "inliers": 2772
+      }
+    },
+    "edge_inliers": "75/126",
+    "edge_yaw_vs_room_deg": -2.89,
+    "along_axis_world_y_sign": -1.0,
+    "desk_length_recon": 1.3116,
+    "desk_depth_recon": 0.5331
+  }
+}

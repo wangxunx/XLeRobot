@@ -176,13 +176,19 @@ class XlerobotFront(Xlerobot):
                 c.entity_uid = {"fetch_right_arm_camera": "Fixed_Jaw", "fetch_left_arm_camera": "Fixed_Jaw_2"}[c.uid]
                 c.pose = Pose.create_from_pq(*official_wrist_camera_pose(c.uid if HW == "xle040" else None))
                 c.fov = np.radians(self.WRIST_FOVY_DEG) if HW != "xle040" else calibrated_fovy(c.uid)
+                if HW == "xle040":  # keep the camera's own housing out of view (hand-eye lens position)
+                    c.near = calibration().get("wrist_near_m", c.near)
             else:
                 c.pose = Pose.create_from_pq([0.0, 0.0, 0.0], [np.cos(h), np.sin(h), 0.0, 0.0])
         return cfgs
 
 
 # ---- real-robot camera calibration (XLE_HW=xle040), realcheck/charuco/make_calibration.py
-CALIBRATION_FILE = "assets/xle040_calibration.json"
+# XLE_CALIB selects the calibration generation: unset = option A (2026-12-16; datasets v6 were converted with
+# it), "planb" = base-anchored hand-eye calibration (2026-12-17, realcheck/CALIBRATION_CN.md section 7).
+# The matching joint map is chosen the same way (to_lerobot.default_joint_map).
+CALIB = os.environ.get("XLE_CALIB", "")
+CALIBRATION_FILE = {"": "assets/xle040_calibration.json", "planb": "assets/xle040_calibration_planb.json"}[CALIB]
 SENSOR_TO_CAL = {"fetch_head": "head", "fetch_left_arm_camera": "left_wrist", "fetch_right_arm_camera": "right_wrist"}
 _calibration = None
 

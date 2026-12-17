@@ -45,8 +45,11 @@ def _robot_mod():
 
 # ------------------------------------------------------------------ joint mapping
 def default_joint_map() -> Path:
-    """joint_map_xle040.yaml (real XLeRobot 0.4.0 calibration) for XLE_HW=xle040, else the identity placeholder."""
-    return HERE / ("joint_map_xle040.yaml" if os.environ.get("XLE_HW") == "xle040" else "joint_map.yaml")
+    """joint_map_xle040.yaml (real XLeRobot 0.4.0 calibration, option A) for XLE_HW=xle040 -
+    joint_map_xle040_planb.yaml with XLE_CALIB=planb - else the identity placeholder."""
+    if os.environ.get("XLE_HW") != "xle040":
+        return HERE / "joint_map.yaml"
+    return HERE / ("joint_map_xle040_planb.yaml" if os.environ.get("XLE_CALIB") == "planb" else "joint_map_xle040.yaml")
 
 
 class JointMap:

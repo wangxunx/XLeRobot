@@ -11,7 +11,15 @@ value = (raw - (range_min + range_max) / 2) * 360 / 4095, so value = deg(q_sim) 
 offset_deg = (mid - zero_raw) * 360 / 4095. Gripper: LeRobot 0..100 over [range_min, range_max]; sim Jaw (ManiSkill
 convention) is 0 at the fully closed reading, so q = (raw - closed_raw) * 2pi/4096.
 Head: pan zero 2036 / direction -1, tilt zero 1714 / direction +1 (head_* captures; tilt 44.9 deg at raw 2222).
+
+Plan B (--handeye RESULT.json from solve_planb_multi.py --official-prior): per-arm joint zeros and hand-eye wrist
+mounts (wrist_roll zero stays 3072: degenerate with the mount, hand-eye mount within ~2-3 deg of the official
+Hex-Nut mount there), wrist near clip --near; written as joint_map_xle040_planb.yaml and
+assets/xle040_calibration_planb.json (selected with XLE_CALIB=planb).
+
+  python make_calibration.py CALIB_OUT JOINTS_JSON [--handeye planb_multi_official_prior.json --near 0.03]
 """
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -29,18 +37,27 @@ CLOSED_RAW = dict(left=2076, right=1769)  # fully closed gripper readings (xle_s
 HEAD = dict(head_motor_1=dict(sim="head_pan_joint", zero=2036, dir=-1), head_motor_2=dict(sim="head_tilt_joint", zero=1714, dir=1))
 
 
-def main(calib_out, joints_json):
+def main(calib_out, joints_json, handeye=None, near=0.03):
     calib_out = Path(calib_out)
     intr = json.load(open(calib_out / "intrinsics.json"))
     mount = json.load(open(calib_out / "wristcam_mount.json"))
     cap = json.load(open(joints_json))
+    he = json.load(open(handeye)) if handeye else None
+    zeros = {side: dict(ZERO) for side in ("left", "right")}
+    if he:
+        for side in ("left", "right"):
+            for j, z in zip(ARM, he[side]["zeros_raw"]):
+                zeros[side][j] = round(float(z), 1)
+            zeros[side]["wrist_roll"] = 3072
+        mount = {f"{s}_wrist": dict(rotvec=he[s]["mount_rotvec"], trans_m=he[s]["mount_trans_m"]) for s in ("left", "right")}
+    sfx = "_planb" if he else ""
     J = cap["joints"]
     keys, deg = [], 360.0 / 4095
     for side in ("left", "right"):
         for j, s in zip(ARM, SIM[side][:5]):
             lo, hi = J[f"{side}_arm_{j}"]["calib_range"]
             keys.append(dict(key=f"{side}_arm_{j}.pos", sim=s, kind="joint", sign=1,
-                             offset_deg=round(((lo + hi) / 2 - ZERO[j]) * deg, 3)))
+                             offset_deg=round(((lo + hi) / 2 - zeros[side][j]) * deg, 3)))
         lo, hi = J[f"{side}_arm_gripper"]["calib_range"]
         keys.append(dict(key=f"{side}_arm_gripper.pos", sim=SIM[side][5], kind="gripper",
                          q0_rad=round((lo - CLOSED_RAW[side]) * TICK, 4), q100_rad=round((hi - CLOSED_RAW[side]) * TICK, 4)))
@@ -57,19 +74,34 @@ def main(calib_out, joints_json):
            "# grippers 0..100). Calibration file: " + str(cap.get("calibration_file")) + "\n"
            "# joint: value = sign * (deg(q_sim) - offset_deg); gripper: value = 100 * (q - q0_rad) / (q100_rad - q0_rad)\n")
     cfg = dict(jaw_open_rad=1.7, keys=keys, cameras=dict(fetch_head="head", fetch_left_arm_camera="left_wrist", fetch_right_arm_camera="right_wrist"))
-    (PKG / "joint_map_xle040.yaml").write_text(hdr + yaml.safe_dump(cfg, sort_keys=False))
+    if he:
+        hdr += ("# Plan B (base-anchored hand-eye, " + ", ".join(Path(p).name for p in he["sessions"]) + "): per-arm zeros (raw) "
+                + json.dumps({s: zeros[s] for s in zeros}) + "\n")
+    (PKG / f"joint_map_xle040{sfx}.yaml").write_text(hdr + yaml.safe_dump(cfg, sort_keys=False))
     cal = dict(
         description="XLeRobot 0.4.0 real-robot calibration (ChArUco captures 2026-12-16, xle_sim_compare/poses_charuco)",
         image_size=[640, 480],
         intrinsics={k: dict(K=v["K"], D=v["D"], rms_px=v["rms_px"]) for k, v in intr.items()},
-        wrist_mount_correction={k: dict(rotvec=v["rotvec"], trans_m=v["trans_m"], method="finger-silhouette fit",
-                                        iou=v["iou"]) for k, v in mount.items()},
-        joint_zero_convention=dict(arm_zero_raw=ZERO, arm_dirs=1, closed_gripper_raw=CLOSED_RAW, head=HEAD,
-                                   note="option A: LeRobot homing pose = so101_new_calib zero; refine with a base-anchored hand-eye capture"),
+        wrist_mount_correction={k: dict(rotvec=v["rotvec"], trans_m=v["trans_m"],
+                                        method="plan-B hand-eye (board-anchored)" if he else "finger-silhouette fit",
+                                        **({} if he else dict(iou=v["iou"]))) for k, v in mount.items()},
+        joint_zero_convention=dict(arm_zero_raw=zeros if he else ZERO, arm_dirs=1, closed_gripper_raw=CLOSED_RAW, head=HEAD,
+                                   note=("plan B: per-arm zeros from the base-anchored hand-eye calibration; wrist_roll 3072"
+                                         if he else "option A: LeRobot homing pose = so101_new_calib zero; refine with a base-anchored hand-eye capture")),
     )
-    (PKG / "assets/xle040_calibration.json").write_text(json.dumps(cal, indent=1))
-    print("wrote", PKG / "joint_map_xle040.yaml", "and", PKG / "assets/xle040_calibration.json")
+    if he:
+        cal.update(description="XLeRobot 0.4.0 real-robot calibration, plan B (hand-eye 2026-12-16/17, sessions "
+                               + ", ".join(Path(p).name for p in he["sessions"]) + "); intrinsics from poses_charuco",
+                   wrist_near_m=near,
+                   handeye=dict(pixel_rms_px=he["pixel_rms_px"], cross_session=he.get("cross_session"),
+                                zeros_sigma_ticks={s: he[s]["zeros_sigma_ticks"] for s in ("left", "right")}))
+    (PKG / f"assets/xle040_calibration{sfx}.json").write_text(json.dumps(cal, indent=1))
+    print("wrote", PKG / f"joint_map_xle040{sfx}.yaml", "and", PKG / f"assets/xle040_calibration{sfx}.json")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    ap = argparse.ArgumentParser()
+    ap.add_argument("calib_out"); ap.add_argument("joints_json")
+    ap.add_argument("--handeye", default=None); ap.add_argument("--near", type=float, default=0.03)
+    a = ap.parse_args()
+    main(a.calib_out, a.joints_json, a.handeye, a.near)

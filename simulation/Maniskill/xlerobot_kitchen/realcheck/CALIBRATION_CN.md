@@ -225,12 +225,53 @@ $PY ../../scripts/validate_pilot.py --raw <raw 目录> --dataset <输出目录>
 
 ---
 
-## 7. 方案 B：更精确的关节零点标定（以后需要时再做）
+## 7. 方案 B：以手臂底座为参考的手眼标定（2026-12-16/17 已完成）
 
-如果真机上发现抓取位置有系统性偏差，可以做一次**以手臂底座为参考**的手眼标定：
-1. 把标定板固定在**相对某条手臂底座已知的位置**，比如板边对齐手臂底座板，用尺子量到毫米级。这样就不再依赖头部相机和小车前表面这些不可靠的参考。
-2. 每条臂拍约 15 个关节变化大的姿态（同第 2 步，`--prefix armL_` / `armR_`）。
-3. 每条臂只剩 **5 个零点 + 6 个腕部相机安装参数**，是标准的手眼标定问题，用 `joint_calib.py` 的思路（像素重投影误差 + 运动学）就能稳定求解。方向固定为 +1，零点初值取方案 A 的值。
+### 7.1 结果和用法
+- 生成文件：`joint_map_xle040_planb.yaml`、`assets/xle040_calibration_planb.json`。用环境变量 **`XLE_CALIB=planb`** 启用；
+  不设置时默认仍是方案 A（v6 数据集是用方案 A 转换的，评测和部署 v6 训练出的策略时必须保持方案 A）。
+- 相对方案 A 的零点修正（度）：
+
+| | 肩部水平 | 肩部抬升 | 肘 | 腕俯仰 | 腕旋转 |
+|---|---|---|---|---|---|
+| 左臂 | −1.2 | +28.4 | −29.0 | +3.9 | 0（3072） |
+| 右臂 | −7.1 | +7.3 | +9.5 | −0.5 | 0（3072） |
+
+  两条臂的肩部抬升、左臂肘的零位正好是 LeRobot 校准量程的中点。
+- 腕部相机安装位姿使用手眼标定的结果（和官方 Hex-Nut 支架相差 1.5–3°、1–2 cm）；腕部相机近裁剪面设为 3 cm，避免仿真相机看到自己的外壳。
+- 端到端验证（`charuco/verify_planb.py`，真机读数 → 关节映射 → 仿真 URDF 和传感器 → 角点投影）：
+  方案 A 32–55 px，方案 B 3–6 px。
+
+### 7.2 采集流程（`robot_side/play_check.py`）
+1. 标定板贴在硬平板上，放在机器人正前方，大致摆正，四角用胶带固定；两条臂都拍完之前不能动。卷尺量到厘米级即可，只用于交叉检查。
+2. `python play_check.py --arm left --session <名字>`，右臂同理（会话名相同）。每个姿态：`t` 松开力矩 → 手扶着摆好 → `t` 锁住 → 手离开 →
+   等 `STEADY` → `c`。按 `c` 后，工具先由舵机把每个关节往回退 3.5° 再转回原位，用来清除手摆姿态留下的隐藏间隙（0.5–4°），
+   然后连续取约 0.6 s 的画面，检查合格后才保存。每条臂约 15 个姿态，窗口里会显示各关节的覆盖范围。
+3. `s` 键只做复位、不拍照，用来检查复位效果是否可重复（第二次复位时相机转动应小于 0.2°）。
+
+### 7.3 求解
+```bash
+C=xle_sim_compare; S=$C/handeye
+XLE_HW=xle040 $PY charuco/solve_planb.py $S/planb2 --intrinsics $C/calib_out/intrinsics.json --scene $C/scene_planb1.json \
+    --mount $C/calib_out/wristcam_mount.json --out $C/calib_out/planb2_result.json          # 单次采集，用作初值
+XLE_HW=xle040 $PY charuco/solve_planb_multi.py $S/planb1 $S/planb2 --init $C/calib_out/planb_multi_result.json \
+    --intrinsics $C/calib_out/intrinsics.json --scene $C/scene_planb1.json --mount <手指轮廓 json> \
+    --official-prior 5,5 --validate 1:0 --out $C/calib_out/planb_multi_official_prior.json  # 多次采集联合求解 + 跨会话验证
+$PY charuco/make_calibration.py $C/calib_out $C/poses_charuco/arm_01/joints.json \
+    --handeye $C/calib_out/planb_multi_official_prior.json --near 0.03                        # 写出 *_planb 两个文件
+XLE_HW=xle040 XLE_CALIB=planb $PY charuco/verify_planb.py --sessions $S/planb1 $S/planb2 \
+    --intrinsics $C/calib_out/intrinsics.json --limits $C/poses_charuco/arm_01/joints.json --out $C/calib_out/verify_planb
+```
+
+### 7.4 走过的弯路
+| 问题 | 原因 / 教训 |
+|---|---|
+| 关力矩、用手扶着拍，求解不收敛 | 每个关节在编码器和连杆之间有约 0.5–1.3° 的隐藏间隙，手的力会把它推到随机的位置并停住。必须开力矩、手离开，并先用舵机复位 |
+| 只用 15 个姿态时，左臂的肘和腕俯仰有两个解 | 两个解给出的腕部相机位姿几乎一样；合并两次采集，再参考 LeRobot 量程中点来判断 |
+| 用手指轮廓推腕旋转零点 | 手指轮廓有歧义（旧掩膜推出 +14°，新掩膜推出 −18°），不可靠。腕旋转零点保持 3072，安装位姿用手眼标定的结果 |
+| 手指掩膜漏掉了白色鳍条 | 自动曝光使白色区域在不同图之间变化很大；改用"白色像素多数投票 + 深色区域波动小"来提取掩膜 |
+| 板子观测的验收阈值设成 1.5 px | 3D 打印手臂每个姿态有约 0.5–1° 的随机误差，实际能达到 3–6 px；改用跨会话预测误差（新标定 6 px，方案 A 约 60–100 px）作为判据 |
+| 仍未解决 | 左腕相机沿光轴比右腕靠后约 16 mm（板子数据坚持这个结果）；仿真里夹爪在真机闭合读数下没有完全合拢 |
 
 ---
 
@@ -245,7 +286,9 @@ $PY ../../scripts/validate_pilot.py --raw <raw 目录> --dataset <输出目录>
 | `realcheck/charuco/detect_and_intrinsics.py` | ChArUco 检测 + 三个相机的内参 |
 | `realcheck/charuco/wristcam_mount_fit.py` | 腕部相机安装位置（手指轮廓拟合） |
 | `realcheck/charuco/joint_calib.py` | 整体优化（实验性，见第 6 节） |
-| `realcheck/charuco/make_calibration.py` | 生成 `assets/xle040_calibration.json` 和 `joint_map_xle040.yaml` |
+| `realcheck/charuco/make_calibration.py` | 生成 `assets/xle040_calibration.json` 和 `joint_map_xle040.yaml`（加 `--handeye` 时生成 `*_planb`） |
+| `realcheck/robot_side/play_check.py`、`torque_hold.py` | 方案 B 采集（力矩锁定、复位、稳定检测）、间隙检查 |
+| `realcheck/charuco/solve_planb.py`、`solve_planb_multi.py`、`verify_planb.py` | 方案 B 求解、多次采集联合求解、端到端验证 |
 | `realcheck/charuco/verify_calibration.py` | 验证：仿真和真机手指重合度、映射来回换算 |
 | `realcheck/compare_real.py` | 真机和仿真同姿态的渲染比对 |
 | `robot.py`（`sensor_overrides`、`calibrated_K`、`official_wrist_camera_pose`） | 仿真读取标定结果 |

@@ -142,6 +142,8 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--validate", default=None, help="TRAIN_IDX:TEST_IDX (session indices) cross-session check")
     ap.add_argument("--mount-prior", default=None, help="SIG_DEG,SIG_MM: free wrist_roll zero, silhouette mount as prior")
+    ap.add_argument("--official-prior", default=None,
+                    help="SIG_DEG,SIG_MM: wrist_roll fixed at 3072, official Hex-Nut mount (zero correction) as prior")
     a = ap.parse_args()
     intr = json.loads(Path(a.intrinsics).read_text())
     scene = json.loads(Path(a.scene).read_text())
@@ -158,6 +160,9 @@ def main():
     optA = {s: (S.ZERO_A.copy(), np.r_[sil[f"{s}_wrist"]["rotvec"], sil[f"{s}_wrist"]["trans_m"]]) for s in SIDES}
 
     prior, free = None, (0, 1, 2, 3)
+    if a.official_prior:
+        sd, sm = (float(v) for v in a.official_prior.split(","))
+        prior = dict(mount={s: np.zeros(6) for s in SIDES}, sig_rad=np.radians(sd), sig_m=sm / 1000, w_px=3.0)
     if a.mount_prior:
         sd, sm = (float(v) for v in a.mount_prior.split(","))
         prior = dict(mount={s: optA[s][1] for s in SIDES}, sig_rad=np.radians(sd), sig_m=sm / 1000, w_px=3.0)
@@ -190,9 +195,9 @@ def main():
         z, mt = arms[s]
         zs = std[k:k + len(free)]; k += len(free) + 6
         Xs = kin.T_FJ_CAM @ H.se3(np.r_[sil[f"{s}_wrist"]["rotvec"], sil[f"{s}_wrist"]["trans_m"]])
-        if prior is None:
+        if prior is None or a.official_prior:
             d, res_deg = S.roll_from_silhouette(kin.T_FJ_CAM @ H.se3(mt), Xs, axis)
-            zr = 3072 + d / H.TICK
+            zr = 3072 + d / H.TICK if prior is None else 3072.0
         else:  # roll solved directly; report how far the mount moved from the silhouette prior
             zr = float(z[4])
             res_deg = S.rot_deg((kin.T_FJ_CAM @ H.se3(mt))[:3, :3], Xs[:3, :3])

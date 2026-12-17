@@ -27,7 +27,7 @@ from mani_skill.sensors.camera import CameraConfig
 from mani_skill.utils import sapien_utils
 from mani_skill.utils.registration import register_env
 from mani_skill.utils.structs.pose import Pose
-from mani_skill.utils.structs.types import SimConfig
+from mani_skill.utils.structs.types import SceneConfig, SimConfig
 from transforms3d.quaternions import mat2quat
 
 from xlerobot_kitchen import kitchen_env as K
@@ -39,6 +39,13 @@ FRAME = json.loads((HERE / "assets/office_frame.json").read_text())
 ASSET_DIR = Path(os.environ.get("XLE_OFFICE_ASSETS", "~/project/xle_office_assets/hf")).expanduser()
 DESK = FRAME["desk"]
 DESK_THICKNESS = 0.03
+# Physics. The kitchen's 120 Hz / default solver squirted the thin, light office objects (1.5 cm marker,
+# 40 g) out of the 2.8 N*m grasp; a weaker jaw (0.8 N*m) held them while lifting but let them slip or
+# tilt 20-40 deg while carrying. Giver phase (grasp, lift, carry to the handover), 10 seeds:
+#   120 Hz default solver, 2.8 N*m: 6-7/10 held     0.8 N*m: 8/10, markers tilted ~35 deg
+#   240 Hz, 30 position / 4 velocity iterations, 2.8 N*m: 10/10 held, tilt <= 17 deg
+SIM_FREQ = 240
+SCENE_CONFIG = SceneConfig(solver_position_iterations=30, solver_velocity_iterations=4)
 # group-2 collision bit shared by the floor, the desk and the robot cart: the cart is moved by virtual
 # root joints and must not touch them (as with the RoboCasa fixtures in the kitchen)
 STATIC_BIT = 30
@@ -71,7 +78,7 @@ class XLeRobotOfficeEnv(BaseEnv):
     # ---- config ------------------------------------------------------------------------------
     @property
     def _default_sim_config(self):
-        return SimConfig(spacing=8, sim_freq=K.SIM_FREQ, control_freq=K.CONTROL_FREQ)
+        return SimConfig(spacing=8, sim_freq=SIM_FREQ, control_freq=K.CONTROL_FREQ, scene_config=SCENE_CONFIG)
 
     @property
     def _default_sensor_configs(self):

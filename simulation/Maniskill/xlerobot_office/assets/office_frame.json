@@ -1,6 +1,6 @@
 {
   "note": "world = scale * R @ p_gltf + t  (p_gltf: office_*.spz / office_mesh.glb coordinates)",
-  "scale": 1.1361136071859326,
+  "scale": 1.0674052256115203,
   "R": [
     [
       -0.52051318,
@@ -19,26 +19,26 @@
     ]
   ],
   "t": [
-    -0.534053,
-    0.391575,
-    -0.288947
+    -0.501755,
+    0.367894,
+    -0.226115
   ],
   "desk": {
     "height": 0.75,
-    "depth": 0.6056,
-    "y_min": -0.7451,
-    "y_max": 0.7451
+    "depth": 0.7,
+    "y_min": -0.7,
+    "y_max": 0.7
   },
   "robot_zone": {
     "x": [
-      -1.485,
-      0.146
+      -1.395,
+      0.137
     ],
     "y": [
-      -0.685,
-      0.505
+      -0.643,
+      0.475
     ],
-    "z_max": 0.944,
+    "z_max": 0.932,
     "n": 135938
   },
   "diagnostics": {
@@ -62,6 +62,12 @@
     "edge_yaw_vs_room_deg": -2.89,
     "along_axis_world_y_sign": -1.0,
     "desk_length_recon": 1.3116,
-    "desk_depth_recon": 0.5331
+    "desk_depth_recon": 0.5331,
+    "floor_z_world": 0.0454,
+    "scale_from": {
+      "length": 1.0674,
+      "height": 1.1361,
+      "depth": 1.3132
+    }
   }
 }

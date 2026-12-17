@@ -12,9 +12,13 @@ so the desk top is the plane z = desk_height, x in [0, depth]. Output: a similar
 world = s * R @ p_gltf + t (p_gltf: SPZ / office_mesh.glb coordinates), the desk box and the
 region where the robot stands (the "clearance" box of office_clearance.spz).
 
-The desk top is the reference for gravity (the head camera looks at it, so it must line up best);
-the scale comes from the real desk height (--desk-height, measured 0.75 m) divided by the
-reconstructed desk-floor distance, or from --scale.
+The desk top is the reference for gravity and height (the head camera looks at it, so it must line
+up best): the reconstructed desk-top plane is put at z = --desk-height. The reconstruction is not
+metrically consistent (real desk 1.40 x 0.70 x 0.75 m; reconstructed 1.31 x 0.53 x 0.66 with the
+floor 4-5 cm uncertain, i.e. scales 1.07 / 1.31 / 1.14), so the scale comes from the most reliable
+measure, the desk length (--desk-length), else from the height, or --scale. The physics desk uses the
+real dimensions (--desk-length, --desk-depth); only its front part (the reachable strip) is seen
+closely, and the front edge is aligned exactly.
 
   gs_venv/bin/python fit_office_frame.py --spz office_clearance.spz --out ../assets/office_frame.json
 """
@@ -91,7 +95,9 @@ def main():
     ap.add_argument("--spz", required=True, help="office_clearance.spz (chair removed: clean desk front edge)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--desk-height", type=float, default=0.75, help="real desk top above the floor (m)")
-    ap.add_argument("--scale", type=float, default=None, help="metric scale of the reconstruction (default: from desk height)")
+    ap.add_argument("--desk-length", type=float, default=1.40, help="real desk length (m); sets the scale")
+    ap.add_argument("--desk-depth", type=float, default=0.70, help="real desk depth (m)")
+    ap.add_argument("--scale", type=float, default=None, help="metric scale of the reconstruction (overrides --desk-length)")
     args = ap.parse_args()
     rng = np.random.default_rng(0)
 
@@ -120,7 +126,6 @@ def main():
         floors[name] = dict(z=float(c_f[2]), tilt_deg=float(np.degrees(np.arccos(n_f[2]))), n=int(sel.sum()), inliers=int(inl.sum()))
     z_floor = float(np.median([f["z"] for f in floors.values()]))
     height_recon = z_desk - z_floor
-    scale = args.scale if args.scale else args.desk_height / height_recon
 
     # 3) desk front edge (gravity-aligned): front-most desk-top points per bin along the desk
     near = np.abs(Pu[:, 2] - z_desk) < 0.012
@@ -140,6 +145,8 @@ def main():
     on = (v > -0.01) & (v < 0.8)
     u_lo, u_hi = np.percentile(u[on], [0.5, 99.5])
     depth = float(np.percentile(v[on & (u > u_lo + 0.1) & (u < u_hi - 0.1)], 99.5))
+    length_recon = float(u_hi - u_lo)
+    scale = args.scale or (args.desk_length / length_recon if args.desk_length else args.desk_height / height_recon)
 
     # 4) world frame: x into the desk, y along the edge (left when facing the desk), origin on the floor
     into = Rroom[:2, :2] @ np.array([-d_e[1], d_e[0]])  # room -> reconstruction (gravity-aligned) xy
@@ -149,9 +156,9 @@ def main():
     yaw = np.arctan2(into[1], into[0])
     R_yaw = rot_z(-yaw)  # 'into' -> +x; then +y = left of +x = 'along' reversed? keep right-handed frame
     R = R_yaw @ R_up @ GLTF_TO_ZUP
-    t = -scale * (R_yaw @ np.array([mid[0], mid[1], z_floor]))
+    t = -scale * (R_yaw @ np.array([mid[0], mid[1], z_desk])) + np.array([0, 0, args.desk_height])
     y_dir = (R_yaw @ np.r_[along, 0])[1]
-    half = 0.5 * (u_hi - u_lo) * scale
+    half = 0.5 * (args.desk_length or length_recon * scale)
 
     # 5) robot zone: the gaussians office_clearance.spz made transparent (chair + floor in front of the desk)
     Z = g["means"][g["opacities"] == 0]
@@ -164,14 +171,17 @@ def main():
     out = dict(
         note="world = scale * R @ p_gltf + t  (p_gltf: office_*.spz / office_mesh.glb coordinates)",
         scale=float(scale), R=R.round(8).tolist(), t=t.round(6).tolist(),
-        desk=dict(height=args.desk_height, depth=round(depth * scale, 4), y_min=round(-half, 4), y_max=round(half, 4)),
+        desk=dict(height=args.desk_height, depth=args.desk_depth or round(depth * scale, 4), y_min=round(-half, 4), y_max=round(half, 4)),
         robot_zone=zone,
         diagnostics=dict(
             desk_tilt_deg=round(float(np.degrees(np.arccos(n_desk[2]))), 3), desk_height_recon=round(height_recon, 4),
             floor_patches=floors, edge_inliers=f"{int(inl_e.sum())}/{len(edge)}",
             edge_yaw_vs_room_deg=round(float(np.degrees(np.arctan2(d_e[1], d_e[0]))), 3),
             along_axis_world_y_sign=float(np.sign(y_dir)), desk_length_recon=round(float(u_hi - u_lo), 4),
-            desk_depth_recon=round(depth, 4)),
+            desk_depth_recon=round(depth, 4), floor_z_world=round(float(args.desk_height - scale * height_recon), 4),
+            scale_from=dict(length=round(args.desk_length / length_recon, 4) if args.desk_length else None,
+                            height=round(args.desk_height / height_recon, 4),
+                            depth=round(args.desk_depth / depth, 4) if args.desk_depth else None)),
     )
     Path(args.out).write_text(json.dumps(out, indent=2))
     print(json.dumps(out, indent=2))

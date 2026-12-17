@@ -103,7 +103,12 @@ def main():
         for k in range(args.episodes):
             seed = args.seed_start + k
             arm = ("left", "right")[k % 2]
-            obs, _ = env.reset(seed=seed, options=dict(arm=arm))
+            try:
+                obs, _ = env.reset(seed=seed, options=dict(arm=arm))
+            except RuntimeError as e:  # e.g. no counter fits the robot for this seed's kitchen layout
+                print(f"[eval] {task} {k + 1}/{args.episodes} seed={seed} {arm:5s} SKIPPED (reset failed: {e})",
+                      flush=True)
+                continue
             t0, steps, success, infer_t, frames = time.time(), 0, False, [], []
             while steps < args.max_steps and not success:
                 qpos = obs["agent"]["qpos"][0].cpu().numpy().astype(np.float64)

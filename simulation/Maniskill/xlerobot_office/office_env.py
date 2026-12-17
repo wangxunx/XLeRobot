@@ -5,8 +5,10 @@ of the desk front edge, +x into the desk, +z up. Physics only needs the floor (z
 (a box, top at ``desk.height``); the reconstruction is appearance only:
 
   background="mesh"  office_mesh.glb as a visual (previews, debugging)
-  background=None    floor / desk boxes rendered plainly; the 3DGS office is composited in afterwards
-                     (gs/ compositing at dataset conversion)
+  background=None    floor / desk boxes rendered plainly
+  background="gs"    as None, plus ``composite_sensor_images``: the office 3DGS reconstruction (rendered by
+                     the gs/server.py process) replaces every pixel not covered by the robot or a task
+                     object in front of it (obs_mode must include rgb, depth and segmentation)
 
 ``XLeOffice-Empty-v1`` is the bare scene (robot parked at the desk, no task objects). The robot model,
 controller, ready pose and helper methods are the kitchen pipeline's (xlerobot_kitchen), with the
@@ -94,7 +96,7 @@ class XLeRobotOfficeEnv(BaseEnv):
         super()._load_agent(options, sapien.Pose(p=[-1.0, 0.0, 0.0]))
 
     def _load_scene(self, options: dict):
-        plain = self.background is None
+        plain = self.background in (None, "gs")
         b = self.scene.create_actor_builder()
         b.add_box_collision(sapien.Pose([0, 0, -0.05]), half_size=[5, 5, 0.05])
         if plain:
@@ -154,6 +156,47 @@ class XLeRobotOfficeEnv(BaseEnv):
 
     def evaluate(self):
         return {}
+
+    # ---- 3DGS background ---------------------------------------------------------------------
+    GS_DEPTH_TOL = 0.01  # m: sim pixels within this behind the splat surface still win (contact with the desk)
+
+    def _bg_seg_ids(self) -> np.ndarray:
+        ids = [i for i, obj in self.segmentation_id_map.items() if getattr(obj, "name", None) in ("floor", "desk")]
+        return np.array([0] + ids)
+
+    def composite_sensor_images(self, obs: dict) -> dict:
+        """{camera: rgb uint8 (H, W, 3)}: sim robot / objects over the office 3DGS background."""
+        if getattr(self, "_gs", None) is None:
+            from .gs.client import GSClient
+
+            self._gs = GSClient()
+        params = self.get_sensor_params()
+        bg_ids = self._bg_seg_ids()
+        groups = {}
+        for cam, d in obs["sensor_data"].items():
+            H, W = d["rgb"].shape[1:3]
+            groups.setdefault((W, H), []).append(cam)
+        out = {}
+        for (W, H), cams in groups.items():
+            vms = []
+            for cam in cams:
+                vm = np.eye(4)
+                vm[:3] = params[cam]["extrinsic_cv"][0].cpu().numpy()
+                vms.append(vm)
+            Ks = np.stack([params[cam]["intrinsic_cv"][0].cpu().numpy() for cam in cams])
+            g_rgb, g_d, g_a = self._gs.render(np.stack(vms), Ks, W, H)
+            for i, cam in enumerate(cams):
+                d = obs["sensor_data"][cam]
+                rgb = d["rgb"][0].cpu().numpy()
+                depth = d["depth"][0, ..., 0].cpu().numpy().astype(np.float32) / 1000.0
+                depth[depth <= 0] = np.inf
+                seg = d["segmentation"][0, ..., 0].cpu().numpy()
+                fg = ~np.isin(seg, bg_ids)
+                use_sim = fg & ((depth <= g_d[i] + self.GS_DEPTH_TOL) | (g_a[i] < 0.5))
+                a = g_a[i][..., None]
+                bg = np.clip(g_rgb[i].astype(np.float32) + (1.0 - a) * rgb, 0, 255)  # splat (premultiplied) over sim
+                out[cam] = np.where(use_sim[..., None], rgb, bg).astype(np.uint8)
+        return out
 
     def _get_obs_extra(self, info: dict):
         return dict()

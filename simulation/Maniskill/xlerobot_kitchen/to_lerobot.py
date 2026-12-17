@@ -204,6 +204,10 @@ def worker(args, jobs, task_index, queue, render_device):
     import xlerobot_kitchen  # noqa: F401
     from xlerobot_kitchen.kitchen_env import QPOS_NAMES
 
+    office = any(ep["env_id"].startswith("XLeOffice-") for _, ep in jobs)
+    if office:
+        import xlerobot_office  # noqa: F401
+
     jm = JointMap(args.joint_map)
     qidx = {n: i for i, n in enumerate(QPOS_NAMES)}
     sizes = {cam: (args.wrist_height, args.wrist_width) if "arm" in cam else (args.height, args.width)
@@ -212,17 +216,24 @@ def worker(args, jobs, task_index, queue, render_device):
     out = Path(args.out)
     for ep_index, ep in jobs:
         if ep["env_id"] not in envs:
+            # office: sim robot / objects composited over the 3DGS office (needs depth + segmentation and
+            # the gs/server.py render server); background="none" renders the plain sim
+            is_office = ep["env_id"].startswith("XLeOffice-")
+            extra = dict(background=None if args.background == "none" else "gs") if is_office else {}
             envs[ep["env_id"]] = gym.make(
-                ep["env_id"], sim_backend="cpu", obs_mode="rgb", control_mode="pd_joint_pos_dual_arm",
+                ep["env_id"], sim_backend="cpu", control_mode="pd_joint_pos_dual_arm",
+                obs_mode="rgb+depth+segmentation" if extra.get("background") == "gs" else "rgb",
                 reconfiguration_freq=1, render_backend=render_device,
-                sensor_configs=_robot_mod().sensor_overrides({cam: (w, h) for cam, (h, w) in sizes.items()}))
+                sensor_configs=_robot_mod().sensor_overrides({cam: (w, h) for cam, (h, w) in sizes.items()}), **extra)
         env = envs[ep["env_id"]]
         u = env.unwrapped
         with h5py.File(ep["h5"], "r") as f:
             actions = f["actions"][()]
             states = h5_group_to_dict(f["env_states"])
         forced = ep["meta"].get("forced_arm")
-        env.reset(seed=ep["seed"], options=dict(arm=forced) if forced else None)
+        opts = ep["meta"].get("reset_options") or (dict(arm=forced) if forced else None)
+        env.reset(seed=ep["seed"], options=opts)
+        composite = getattr(u, "background", None) == "gs"
         T = len(actions)
         frames = {cam: [] for cam in jm.cameras}
         st, ac = np.zeros((T, len(jm.names)), np.float32), np.zeros((T, len(jm.names)), np.float32)
@@ -231,8 +242,9 @@ def worker(args, jobs, task_index, queue, render_device):
             obs = u.get_obs()
             qpos = obs["agent"]["qpos"][0].cpu().numpy().astype(np.float64)
             qvel = obs["agent"]["qvel"][0].cpu().numpy().astype(np.float64)
+            imgs = u.composite_sensor_images(obs) if composite else None
             for cam in jm.cameras:
-                frames[cam].append(obs["sensor_data"][cam]["rgb"][0].cpu().numpy())
+                frames[cam].append(imgs[cam] if composite else obs["sensor_data"][cam]["rgb"][0].cpu().numpy())
             st[t] = jm.state(qpos, qvel, qidx)
             ac[t] = jm.action(actions[t].astype(np.float64), qpos, qidx)
         chunk = ep_index // CHUNK
@@ -286,6 +298,8 @@ def main():
     ap.add_argument("--render-device", default="auto", help="auto | cpu | comma list of pci:<bus hex>, e.g. pci:43,pci:63")
     ap.add_argument("--render-gpus", type=int, default=2, help="with auto: number of idle GPUs to spread rendering over")
     ap.add_argument("--joint-map", default=None, help="default: joint_map_xle040.yaml for XLE_HW=xle040, else joint_map.yaml")
+    ap.add_argument("--background", default="gs", choices=["gs", "none"],
+                    help="office tasks: composite the 3DGS office (gs/server.py must run) or plain sim")
     ap.add_argument("--max-episodes", type=int, default=None)
     ap.add_argument("--episodes-per-worker", type=int, default=8, help="worker processes are recycled after this")
     args = ap.parse_args()

@@ -129,6 +129,22 @@ class EpisodeRecorder:
         return self.u
 
 
+def task_plugin(task: str) -> dict:
+    """Expert, env kwargs and per-episode side option for a task id (kitchen PnP or office handover)."""
+    if task.startswith("XLeOffice-"):
+        import xlerobot_office  # noqa: F401
+        from xlerobot_office.expert import ScriptedHandover
+
+        # side option: the giver arm (alternated / forced like the kitchen arm); no background while collecting
+        return dict(make_expert=lambda env, rng: ScriptedHandover(env, rng), side_key="giver", max_steps=900,
+                    make_kwargs=dict(background=None))
+    import xlerobot_kitchen  # noqa: F401
+    from xlerobot_kitchen.experts import ExpertConfig, ScriptedPnP
+
+    cfg = ExpertConfig()
+    return dict(make_expert=lambda env, rng: ScriptedPnP(env, rng, cfg), side_key="arm", max_steps=600, make_kwargs={})
+
+
 def existing_episodes(out: Path):
     """(count, max seed) of episodes already saved under ``out``."""
     seeds = [int(p.stem.split("_")[1]) for p in out.glob("w*/ep_*.h5")]
@@ -144,17 +160,16 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
     import torch
 
     torch.set_num_threads(1)
-    import xlerobot_kitchen  # noqa: F401
-    from xlerobot_kitchen.experts import ExpertConfig, ScriptedPnP
+    plugin = task_plugin(args.task)
+    max_steps = args.max_steps or plugin["max_steps"]
 
     out = Path(args.out) / f"w{wid:03d}"
     out.mkdir(parents=True, exist_ok=True)
     env = gym.make(args.task, sim_backend="cpu", obs_mode="none", control_mode=CONTROL_MODE,
-                   max_episode_steps=args.max_steps, reconfiguration_freq=1, num_envs=1,
-                   render_backend=args.render_backend)
+                   max_episode_steps=max_steps, reconfiguration_freq=1, num_envs=1,
+                   render_backend=args.render_backend, **plugin["make_kwargs"])
     rec = EpisodeRecorder(env)
     u = env.unwrapped
-    cfg = ExpertConfig()
     saved, attempts, reasons = 0, 0, Counter()
     seed = seed_start + wid
     t0 = time.time()
@@ -164,8 +179,8 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
             # alternate the arm by seed: exactly balanced left/right attempts; the forced arm
             # survives kitchen rebuilds inside reset (options are passed along)
             arm = args.arm if args.arm in ("left", "right") else ("left", "right")[(seed // n_workers) % 2]
-            rec.reset(seed=seed, options=dict(arm=arm))
-            ok, steps, why = ScriptedPnP(rec, np.random.RandomState(seed), cfg).run(max_steps=args.max_steps)
+            rec.reset(seed=seed, options={plugin["side_key"]: arm})
+            ok, steps, why = plugin["make_expert"](rec, np.random.RandomState(seed)).run(max_steps=max_steps)
         except Exception as e:  # keep the worker alive; a bad scene must not kill the run
             ok, steps, why = False, 0, f"error: {type(e).__name__}"
         if ok:
@@ -175,7 +190,8 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
         reasons["ok" if ok else why.split(" (")[0]] += 1
         if ok:
             save_episode(out / f"ep_{seed:07d}.h5", args.task, seed, rec.actions, rec.states, arm)
-            meta = dict(seed=int(seed), task=args.task, steps=int(steps), forced_arm=arm, **u.episode_metadata())
+            meta = dict(seed=int(seed), task=args.task, steps=int(steps), forced_arm=arm,
+                        reset_options={plugin["side_key"]: arm}, **u.episode_metadata())
             with open(out / "meta.jsonl", "a") as f:
                 f.write(json.dumps(meta) + "\n")
             saved += 1
@@ -192,7 +208,7 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed-start", type=int, default=0)
-    ap.add_argument("--max-steps", type=int, default=600)
+    ap.add_argument("--max-steps", type=int, default=None, help="default: 600 kitchen, 900 office")
     ap.add_argument("--max-attempts-factor", type=int, default=5, help="stop after episodes * factor attempts")
     ap.add_argument("--attempts-per-worker", type=int, default=8, help="worker processes are recycled after this")
     ap.add_argument("--render-backend", default="none", help="no rendering needed while collecting (saves ~1.5 GB/worker)")

@@ -56,12 +56,20 @@ class HandoverConfig:
     handover_x: tuple = (0.29, 0.33)  # robot frame, object centre
     handover_y: tuple = (-0.02, 0.02)
     handover_h: tuple = (0.06, 0.08)  # object bottom above the desk (flat objects)
-    stick_handover_h: tuple = (0.045, 0.06)  # glue stick bottom above the desk
+    stick_handover_h: tuple = (0.06, 0.075)  # glue stick bottom above the desk
+    # further out than for flat objects: the receiver's side grasp needs room to back off along its
+    # approach (closer in, every pre-grasp folded the arm past its limits)
+    stick_handover_x: tuple = (0.34, 0.38)
     stick_top_grasp: float = 0.006  # giver TCP below the glue stick top
-    stick_recv_h: float = 0.028  # receiver TCP above the stick bottom (cup task constant)
-    recv_pitches: tuple = (0, 10, 20, 30, 40)
+    stick_recv_h: float = 0.022  # receiver TCP above the stick bottom (= HandoverCupEnv.RECEIVER_GRASP_H)
+    stick_pitches: tuple = (90, 85, 80, 75, 70, 65, 60, 55)  # giver grasp of the cap end
+    stick_jaw_open: float = 1.0  # receiver: a thin stick needs little opening; the wide swing knocked it over
+    stick_recv_margin: float = 0.012  # receiver: fixed pad 12 mm from the stick (4 mm: arm tracking error knocked it)
+    recv_pitches: tuple = (25, 20, 30, 15, 35, 10, 5, 0)
     release_clear: float = 0.015  # object bottom above the box rim at release
     pos_noise: float = 0.003
+    final_settle_steps: int = 45  # a dropped stick keeps rocking in the cup for ~1 s
+    handover_tries: int = 6  # handover points sampled before giving up
     carry_speed: float = 0.6
     lift_speed: float = 0.5
 
@@ -132,6 +140,40 @@ class ScriptedHandover:
             q = q2
         return out
 
+    def ip_line(self, arm, pa, pb, pitch, tcp_local, q_init, step=0.025):
+        """In-plane waypoints (fixed pitch) with the TCP on a straight line (None if infeasible)."""
+        n = max(1, int(np.ceil(np.linalg.norm(np.asarray(pb) - pa) / step)))
+        out, q = [], q_init
+        for i in range(1, n + 1):
+            q2, _, _ = self.u.ik[arm].solve_grasp(pa + i / n * (np.asarray(pb) - pa), q, pitches_deg=(pitch,), tcp_local=tcp_local)
+            if q2 is None:
+                return None
+            out.append(q2)
+            q = q2
+        return out
+
+    def pitch_of(self, arm, q) -> float:
+        R = self.u.ik[arm].fk(q).to_transformation_matrix()[:3, :3]
+        return float(np.degrees(np.arcsin(np.clip(R[2, 1], -1, 1))))  # approach = -y, pitch down
+
+    def ip_cart(self, arm, qa, qb, tcp_local, step=0.025):
+        """Waypoints from qa to qb with the TCP on a straight line and the pitch blended (in-plane IK).
+        Falls back to the direct joint move if an intermediate point has no solution."""
+        ik = self.u.ik[arm]
+        pa, pb = ik.tcp(qa, tcp_local), ik.tcp(qb, tcp_local)
+        n = int(np.ceil(np.linalg.norm(pb - pa) / step))
+        da, db = self.pitch_of(arm, qa), self.pitch_of(arm, qb)
+        out, q = [], qa
+        for i in range(1, n):
+            t = i / n
+            pd = da + t * (db - da)
+            q2, _, _ = ik.solve_grasp(pa + t * (pb - pa), q, pitches_deg=(pd, pd - 10, pd + 10, pd - 20, pd + 20), tcp_local=tcp_local)
+            if q2 is None:
+                return [qb]
+            out.append(q2)
+            q = q2
+        return out + [qb]
+
     def joint_line(self, arm, qa, qb):
         """Joint-space path (ready <-> hover moves high above the desk)."""
         return [qb]
@@ -197,7 +239,7 @@ class ScriptedHandover:
             return False, self.steps, "timeout"
         if not ok:
             return False, self.steps, self.reason
-        for _ in range(20):
+        for _ in range(cfg.final_settle_steps):
             self._step(self.q_cmd)
             if bool(self.info["success"][0]):
                 return True, self.steps, "ok"
@@ -229,9 +271,10 @@ class ScriptedHandover:
         zt = min(H / 2, 0.045)
         depth = max(0.082, -FINGER_TIP_Y - (zt - cfg.tip_clear))
         tcp_g = tcp_for_width(W, 0.004, depth)
-        hc_r = np.array([rng.uniform(*cfg.handover_x), rng.uniform(*cfg.handover_y)])
-        hc = np.r_[u.to_world(hc_r), self.top + rng.uniform(*cfg.handover_h) + zt]
-        g_h = hc + d * y_dir
+        hcs = []
+        for _ in range(cfg.handover_tries):
+            hc_r = np.array([rng.uniform(*cfg.handover_x), rng.uniform(*cfg.handover_y)])
+            hcs.append(np.r_[u.to_world(hc_r), self.top + rng.uniform(*cfg.handover_h) + zt] + d * y_dir)
         nz = noise()
         yaw_close = np.arctan2(ax[1], ax[0]) + np.pi / 2  # closing axis across the object
         cands = []
@@ -252,7 +295,10 @@ class ScriptedHandover:
             q_lift = self.td_line(G, g, g + [0, 0, cfg.lift_dz], yaw_g, yaw_g, tcp_g, qg)
             if not okh or q_lift is None:
                 continue
-            carry = self.td_line(G, g + [0, 0, cfg.lift_dz], g_h, yaw_g, yaw_g + turn, tcp_g, q_lift[-1])
+            for g_h in hcs:
+                carry = self.td_line(G, g + [0, 0, cfg.lift_dz], g_h, yaw_g, yaw_g + turn, tcp_g, q_lift[-1])
+                if carry is not None:
+                    break
             if carry is None:
                 continue
             plan = (qg, q_hover, q_lift, carry, yaw_g, yaw_g + turn)
@@ -403,35 +449,34 @@ class ScriptedHandover:
         noise = lambda: rng.uniform(-cfg.pos_noise, cfg.pos_noise, 3) * [1, 1, 0]  # noqa: E731
         tcp_g = tcp_for_width(Ws, 0.004, 0.082)
         g = c + (Hs / 2 - cfg.stick_top_grasp) * up_ax + noise()
-        # natural top-down yaw: closing axis perpendicular to the shoulder -> object direction
-        sh = u.ik[G].shoulder_xy(q0)
-        h = g[:2] - sh
-        yaw0 = np.arctan2(h[1], h[0]) + np.pi / 2
-        qg, yaw_g = self.solve_td(G, g, yaw0, tcp_g, q0)
-        if qg is None:
+        # In-plane grasp of the cap end, as steep as reachable (top-down is out of reach this high).
+        # Keeping the pitch while lifting and carrying keeps the stick upright in the gripper.
+        ikg = u.ik[G]
+        grasp = ikg.plan_grasp(g, q0, back=0.06, pitches_deg=cfg.stick_pitches, tcp_local=tcp_g)
+        if grasp is None:
             self.reason = "giver grasp unreachable"
             return False
-        q_hover, _ = self.solve_td(G, g + [0, 0, cfg.hover_dz], yaw_g, tcp_g, qg)
-        if q_hover is None:
-            self.reason = "giver hover unreachable"
-            return False
-        # handover: stick bottom at the chosen height, TCP above it; pitch may have to drop below 90 deg
-        hc_r = np.array([rng.uniform(*cfg.handover_x), rng.uniform(*cfg.handover_y)])
-        bottom_h = rng.uniform(*cfg.stick_handover_h)
-        g_h = np.r_[u.to_world(hc_r), self.top + bottom_h + Hs - cfg.stick_top_grasp]
-        lift = self.td_line(G, g, g + [0, 0, 0.05], yaw_g, yaw_g, tcp_g, qg)
+        qg, q_hover, pg = grasp["q_grasp"], grasp["q_pre"], grasp["pitch"]
+        lift = self.ip_line(G, g, g + [0, 0, 0.05], pg, tcp_g, qg)
         if lift is None:
             self.reason = "giver lift unreachable"
             return False
-        # to the handover: top-down if possible, else the steepest in-plane pose
-        carry = self.td_line(G, g + [0, 0, 0.05], g_h, yaw_g, yaw_g, tcp_g, lift[-1])
+        # handover: stick bottom at the chosen height (lower if the arm does not reach)
+        carry = None
+        for _ in range(cfg.handover_tries):
+            hc_r = np.array([rng.uniform(*cfg.stick_handover_x), rng.uniform(*cfg.handover_y)])
+            bottom_h = rng.uniform(*cfg.stick_handover_h)
+            for dh in (0.0, -0.01, -0.02):
+                g_h = np.r_[u.to_world(hc_r), self.top + bottom_h + dh + Hs - cfg.stick_top_grasp]
+                carry = self.ip_line(G, g + [0, 0, 0.05], g_h, pg, tcp_g, lift[-1])
+                if carry is not None:
+                    break
+            if carry is not None:
+                break
         if carry is None:
-            q_h, pd, _ = u.ik[G].solve_grasp(g_h, lift[-1], pitches_deg=(85, 80, 75, 70), tcp_local=tcp_g)
-            if q_h is None:
-                self.reason = "giver handover pose unreachable"
-                return False
-            carry = [q_h]
-            self.diag["giver_handover_pitch"] = pd
+            self.reason = "giver handover pose unreachable"
+            return False
+        self.diag["giver_pitch"] = pg
 
         o_, c_ = cfg.jaw_open, cfg.jaw_closed
         self._run_segment({G: [q_hover]}, {G: o_})
@@ -447,21 +492,26 @@ class ScriptedHandover:
         c2, _, up2 = self.obj_centre_axis()
         bottom = c2 - Hs / 2 * up2
         r = bottom + cfg.stick_recv_h * up2
-        tcp_r = tcp_for_width(Ws, 0.004, 0.082)
+        tcp_r = tcp_for_width(Ws, cfg.stick_recv_margin, 0.082)  # fixed pad well clear while sliding in
         q_cur = self.q_cmd.copy()
         ikr = u.ik[Rv]
-        qr, pr, appr = ikr.solve_grasp(r, q_cur, pitches_deg=cfg.recv_pitches, tcp_local=tcp_r)
-        if qr is None:
-            self.reason = "receiver grasp unreachable"
-            return False
-        q_pre = ikr.solve_line(r, appr, pr, qr, back=0.07, tcp_local=tcp_r)
-        if q_pre is None:
+        # pitch: the first (preferred order) for which both the grasp and a pre-grasp backed off along
+        # the approach are reachable (a near-horizontal approach backs into the folded-arm limits)
+        plan = None
+        for back in (0.06, 0.045, 0.035):
+            plan = ikr.plan_grasp(r, q_cur, back=back, pitches_deg=cfg.recv_pitches, tcp_local=tcp_r)
+            if plan is not None:
+                break
+        if plan is None:
             self.reason = "receiver pre-grasp unreachable"
             return False
+        qr, pr, q_pre = plan["q_grasp"], plan["pitch"], plan["q_pre"]
         self.diag["receiver_pitch"] = pr
         self.diag["stick_tilt_deg"] = round(float(np.degrees(np.arccos(np.clip(up2[2], -1, 1)))), 1)
-        self._run_segment({Rv: [q_pre]}, {Rv: o_})
-        self._run_segment({Rv: [qr]}, {Rv: o_}, speed=0.6)
+        o_s = cfg.stick_jaw_open
+        self._run_segment({Rv: [self.q_cmd.copy()]}, {Rv: o_s}, "open")
+        self._run_segment({Rv: self.ip_cart(Rv, self.q_cmd.copy(), q_pre, tcp_r)}, {}, speed=0.7)
+        self._run_segment({Rv: self.ip_cart(Rv, q_pre, qr, tcp_r, step=0.01)}, {}, speed=0.4)
         self._run_segment({Rv: [qr]}, {Rv: c_}, "close")
         if not u.grasped_by(o.actor, Rv):
             self.reason = "receiver did not get the stick"
@@ -471,7 +521,7 @@ class ScriptedHandover:
         qg_now = self.q_cmd.copy()
         tcp_now = (u.ik[G].fk(qg_now) * tcp_g).p
         self._run_segment({G: [qg_now]}, {G: o_}, "open")
-        q_up, _, _ = u.ik[G].solve_grasp(tcp_now + [0, 0, 0.05], qg_now, pitches_deg=(90, 85, 80, 75, 70), tcp_local=tcp_g)
+        q_up, _, _ = u.ik[G].solve_grasp(tcp_now + [0, 0, 0.04], qg_now, pitches_deg=(pg, pg - 5, pg - 10), tcp_local=tcp_g)
         if q_up is not None:
             self._run_segment({G: [q_up]}, {})
         self._run_segment({G: [q0]}, {G: c_})

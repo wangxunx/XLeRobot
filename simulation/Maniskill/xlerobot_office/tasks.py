@@ -160,16 +160,19 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
                 continue
             if not self._footprint_on_desk(pick, pwxy, pyaw):
                 continue
-            g = self.pick_grasp_tcp(pick, pwxy, pyaw)
-            ok = any(self.ik[self.giver].solve(tool_pose(g, top_down_rotation(pyaw + np.pi / 2 + k * np.pi), tcp_for_width(0.03)), q0)[1]
-                     for k in (0, 1))
-            if not ok:
+            if not self.giver_grasp_ok(pick, pwxy, pyaw, q0):
                 continue
             self._set_pose(target, twxy, tyaw)
             self._set_pose(pick, pwxy, pyaw)
             return True
         self._park_all()
         return False
+
+    def giver_grasp_ok(self, obj, wxy, yaw, q0) -> bool:
+        """Top-down grasp (either of the two yaws across the object) reachable for the giver."""
+        g = self.pick_grasp_tcp(obj, wxy, yaw)
+        return any(self.ik[self.giver].solve(tool_pose(g, top_down_rotation(yaw + np.pi / 2 + k * np.pi), tcp_for_width(0.03)), q0)[1]
+                   for k in (0, 1))
 
     def to_world_yaw(self, yaw_robot: float) -> float:
         return yaw_robot + self._robot_frame()[1]
@@ -274,9 +277,16 @@ class HandoverCupEnv(XLeOfficeHandoverEnv):
         return np.array([wxy[0], wxy[1], self.desk_top_z + obj.height - 0.005])
 
     # the receiver takes the stick near its bottom with a side grasp (see expert) and lets it drop into the cup
-    RECEIVER_GRASP_H = 0.028  # TCP above the stick bottom
+    RECEIVER_GRASP_H = 0.022  # TCP above the stick bottom
     RELEASE_CLEARANCE = 0.008  # stick bottom above the rim at release
-    RECEIVER_PITCHES = (0, 10, 20, 30, 40)
+    RECEIVER_PITCHES = (25, 20, 30, 15, 35, 10, 5, 0)
+
+    GIVER_PITCHES = (90, 85, 80, 75, 70, 65, 60, 55)  # = expert HandoverConfig.stick_pitches
+
+    def giver_grasp_ok(self, obj, wxy, yaw, q0) -> bool:
+        """In-plane grasp of the cap end with a 6 cm pre-grasp, as the expert plans it."""
+        g = self.pick_grasp_tcp(obj, wxy, yaw)
+        return self.ik[self.giver].plan_grasp(g, q0, back=0.06, pitches_deg=self.GIVER_PITCHES, tcp_local=tcp_for_width(obj.width)) is not None
 
     def release_tcp(self, target_wxy):
         t = self.task_objs["target"]

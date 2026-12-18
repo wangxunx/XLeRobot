@@ -153,7 +153,7 @@ python deploy_real.py --robot xle3 --task "put the bread on the plate" --dry-run
 检查输出：
 - `robot xle3: ports ...`、`present raw: {...}`：电机都读到了；夹爪闭合时读数接近 `closed_raw`。
 - `server metadata`、`[dry] inference ... ms; chunk (30, 17)`：服务正常（第一次 1–2 s 预热，之后约 0.6 s）。
-- 每组第一步 `target - state` 应该都在约 ±1° 以内（不会一启动就冲）。
+- 每组第一步 `target - state`：关节应在约 ±2° 以内、夹爪几个单位以内（不会一启动就冲）。若手臂当前姿态离起始姿态很远，整组后面的步数变化大是正常的。
 - `deploy_logs/<时间>/sent_{head,left_wrist,right_wrist}.png`：送给模型的三张图——颜色正常、左右没接反。
 
 ### 6.3 移到起始姿态并对照
@@ -191,7 +191,7 @@ python park.py --robot xle3 --release      # 只松开力矩（先扶住手臂�
 - [ ] `serve.log` 有 `Loaded norm stats` 和 `server listening`
 - [ ] `probe_robot.py` 找到左右两条总线（左有 7/8，右有 9/10）、三个相机，左右腕已用遮挡法确认
 - [ ] `ROBOTS` 里加了这台机器人，`closed_raw` 是指尖刚好碰上时测的（不要用力捏）
-- [ ] `--dry-run`：推理 < 1 s，第一步增量 ±1° 内，`sent_*.png` 正常
+- [ ] `--dry-run`：推理 < 1 s，第一步关节增量 ±2° 内，`sent_*.png` 正常
 - [ ] 起始姿态的 `start_*.png` 和仿真参考图大体一致
 - [ ] 场景按 6.1 布置，prompt 用训练集原句
 

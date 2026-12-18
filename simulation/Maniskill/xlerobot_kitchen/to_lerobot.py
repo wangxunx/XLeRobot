@@ -90,8 +90,11 @@ class JointMap:
 
         target = {n: a[i] for i, n in enumerate(ARM1)}
         target.update({n: a[5 + i] for i, n in enumerate(ARM2)})
-        target["Jaw"] = np.clip(a[10] * GRIPPER_ACTION_SCALE, *JAW_RANGE)
-        target["Jaw_2"] = np.clip(a[11] * GRIPPER_ACTION_SCALE, *JAW_RANGE)
+        # the fin-ray agent closes below 0 (jaw_lower -0.26): clipping at the stock 0 recorded every
+        # "close" as ~12 % open on the real gripper
+        lo = getattr(self, "jaw_lower", JAW_RANGE[0])
+        target["Jaw"] = np.clip(a[10] * GRIPPER_ACTION_SCALE, lo, JAW_RANGE[1])
+        target["Jaw_2"] = np.clip(a[11] * GRIPPER_ACTION_SCALE, lo, JAW_RANGE[1])
         # head: normalised delta controller ([-1, 1] -> +-0.1 rad) around the current position
         target["head_pan_joint"] = qpos[qidx["head_pan_joint"]] + 0.1 * a[12]
         target["head_tilt_joint"] = qpos[qidx["head_tilt_joint"]] + 0.1 * a[13]
@@ -227,6 +230,7 @@ def worker(args, jobs, task_index, queue, render_device):
                 sensor_configs=_robot_mod().sensor_overrides({cam: (w, h) for cam, (h, w) in sizes.items()}), **extra)
         env = envs[ep["env_id"]]
         u = env.unwrapped
+        jm.jaw_lower = float(getattr(u.agent, "jaw_lower", 0.0))
         with h5py.File(ep["h5"], "r") as f:
             actions = f["actions"][()]
             states = h5_group_to_dict(f["env_states"])

@@ -3,7 +3,7 @@
 One arm (the giver) picks the object on its side of the desk and hands it to the other arm (the
 receiver), which puts it into the container on its own side:
 
-  XLeOffice-HandoverBox-v1   whiteboard marker / eraser / toy bread  -> storage box
+  XLeOffice-HandoverBox-v1   whiteboard marker / eraser               -> storage box
   XLeOffice-HandoverCup-v1   glue stick (upright)                     -> pen cup
 
 The giver side is drawn per episode (``giver`` option / ctor argument: left, right or random). The
@@ -255,7 +255,7 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
 
 @register_env("XLeOffice-HandoverBox-v1", max_episode_steps=MAX_STEPS, asset_download_ids=["xlerobot"])
 class HandoverBoxEnv(XLeOfficeHandoverEnv):
-    PICK_GROUPS = ("marker", "eraser", "bread")
+    PICK_GROUPS = ("marker", "eraser")  # bread dropped: two 4.8 cm grippers on a 10-14 cm round loaf, 0/16 (2026-12-18)
     TARGET = "storage_box"
 
     def _in_target(self) -> bool:

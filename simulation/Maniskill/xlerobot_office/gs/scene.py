@@ -26,6 +26,10 @@ HERE = Path(__file__).resolve().parents[1]
 FLOOR_KEEP = 0.12  # m above the reconstructed floor (world floor_z_world)
 FLOOR_NORMAL_DEG = 30.0
 FLOOR_FLATNESS = 0.35  # thinnest / middle scale
+# The chair back, pushed against the desk, sticks out of the (rotated) clearance box at the desk front edge:
+# a dark slab x -0.12..-0.03, y -0.28..0.16, z 0.71..0.89 (world) where the robot's shoulders are. The chair
+# is moved away for deployment, so it goes too. Boxes in the world frame: (lo xyz, hi xyz).
+EXTRA_REMOVE_BOXES = [((-0.22, -0.40, 0.55), (-0.005, 0.28, 1.00))]
 
 
 def quat_mul(a, b):  # wxyz, broadcast
@@ -63,6 +67,8 @@ class OfficeGS:
             horizontal = np.abs(normal_z) > np.cos(np.radians(FLOOR_NORMAL_DEG))
             carpet = (means_w[:, 2] < floor_z + FLOOR_KEEP) & flat & horizontal
             drop = removed & ~carpet
+            for lo, hi in EXTRA_REMOVE_BOXES:
+                drop |= np.all((means_w > np.array(lo)) & (means_w < np.array(hi)), axis=1)
             opac[drop] = 0.0
             self.n_dropped = int(drop.sum())
         keep = opac > 0.0

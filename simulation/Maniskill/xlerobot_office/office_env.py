@@ -162,10 +162,40 @@ class XLeRobotOfficeEnv(BaseEnv):
 
     # ---- 3DGS background ---------------------------------------------------------------------
     GS_DEPTH_TOL = 0.01  # m: sim pixels within this behind the splat surface still win (contact with the desk)
+    # Shadows of the robot / objects on the desk and floor: the sim renders the plain desk and floor with a
+    # shadow-casting top light; their brightness relative to the actor's typical (lit) brightness is the shadow
+    # factor, softened and applied to the splat. (The reconstruction has the room's own lighting baked in.)
+    SHADOW_STRENGTH = 0.75  # 0: no shadows, 1: full sim shadow contrast (darkest ~0.75 on the splat)
+    SHADOW_SOFTNESS = 0.008  # blur sigma, fraction of the image width
+    HOLE_FILL = 40.0  # rgb filling splat pixels with alpha < 1 (unreconstructed: under the desk, behind the chair)
+
+    def _load_lighting(self, options: dict):
+        if self.background != "gs":
+            return super()._load_lighting(options)
+        # office ceiling light: mostly from above, one shadow caster + ambient + a soft unshadowed fill
+        self.scene.set_ambient_light([0.25, 0.25, 0.25])
+        self.scene.add_directional_light([0.15, 0.1, -1.0], [1.1, 1.1, 1.1], shadow=True, shadow_scale=2.0,
+                                         shadow_map_size=4096)
+        self.scene.add_directional_light([-0.6, 0.4, -0.5], [0.2, 0.2, 0.2])
 
     def _bg_seg_ids(self) -> np.ndarray:
         ids = [i for i, obj in self.segmentation_id_map.items() if getattr(obj, "name", None) in ("floor", "desk")]
         return np.array([0] + ids)
+
+    def _shadow_factor(self, rgb: np.ndarray, seg: np.ndarray) -> np.ndarray:
+        import cv2
+
+        lum = rgb.astype(np.float32).mean(-1)
+        shade = np.ones_like(lum)
+        for i in self._bg_seg_ids()[1:]:
+            m = seg == i
+            if m.sum() < 50:
+                continue
+            ref = np.percentile(lum[m], 75)
+            shade[m] = np.clip(lum[m] / max(ref, 1.0), 0.0, 1.0)
+        sigma = self.SHADOW_SOFTNESS * rgb.shape[1]
+        shade = cv2.GaussianBlur(shade, (0, 0), sigma)
+        return 1.0 - self.SHADOW_STRENGTH * (1.0 - shade)
 
     def composite_sensor_images(self, obs: dict) -> dict:
         """{camera: rgb uint8 (H, W, 3)}: sim robot / objects over the office 3DGS background."""
@@ -197,7 +227,8 @@ class XLeRobotOfficeEnv(BaseEnv):
                 fg = ~np.isin(seg, bg_ids)
                 use_sim = fg & ((depth <= g_d[i] + self.GS_DEPTH_TOL) | (g_a[i] < 0.5))
                 a = g_a[i][..., None]
-                bg = np.clip(g_rgb[i].astype(np.float32) + (1.0 - a) * rgb, 0, 255)  # splat (premultiplied) over sim
+                bg = g_rgb[i].astype(np.float32) + (1.0 - a) * self.HOLE_FILL  # splat (premultiplied) over a dark fill
+                bg = np.clip(bg * self._shadow_factor(rgb, seg)[..., None], 0, 255)
                 out[cam] = np.where(use_sim[..., None], rgb, bg).astype(np.uint8)
         return out
 

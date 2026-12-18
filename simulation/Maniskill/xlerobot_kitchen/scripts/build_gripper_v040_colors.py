@@ -5,7 +5,10 @@
   fin-ray finger skins (gripping face + curved back, textured)  black
 
 Input: assets/gripper_v040/{fixed,moving}_jaw_v040.stl (body + finger, see build_gripper_v040.py).
-Output: assets/gripper_v040/{fixed,moving}_{body,finger_white,finger_black}_v040.stl (same link frames).
+Output: assets/gripper_v040/{fixed,moving}_{body,finger_white,finger_black}_v040.stl (same link frames), and
+convex hulls used as extra collisions by the fin-ray agent: {fixed,moving}_body_v040_hull.stl and
+wrist_camera_v040_hull.stl (the wrist camera and the printed jaw bodies were visual-only / larger than the
+stock collisions, so the two grippers could pass through each other's camera at the handover).
 The finger is the second-largest connected component. Its skins are the inner and outer envelope along
 the closing axis (local x): per 1 mm slice along the finger (local y), faces within SKIN_TOL of the
 slice's min-x or max-x surface and not facing sideways (the flat sides, normal along local z, show the
@@ -50,6 +53,15 @@ def split(name: str):
     print(f"{name}: body {len(body.faces)} faces, finger ribs {len(white.faces)}, finger skins {len(black.faces)}")
 
 
+def hulls():
+    for name in ("fixed_body", "moving_body", "wrist_camera"):
+        m = trimesh.load(OUT / f"{name}_v040.stl", force="mesh")
+        h = m.convex_hull
+        h.export(OUT / f"{name}_v040_hull.stl")
+        print(f"{name} hull: {len(h.faces)} faces, {h.volume * 1e6:.1f} cm3")
+
+
 if __name__ == "__main__":
     for n in ("fixed", "moving"):
         split(n)
+    hulls()

@@ -136,7 +136,7 @@ def task_plugin(task: str) -> dict:
         from xlerobot_office.expert import ScriptedHandover
 
         # side option: the giver arm (alternated / forced like the kitchen arm); no background while collecting
-        return dict(make_expert=lambda env, rng: ScriptedHandover(env, rng), side_key="giver", max_steps=900,
+        return dict(make_expert=lambda env, rng: ScriptedHandover(env, rng), side_key="giver", max_steps=1200,
                     make_kwargs=dict(background=None))
     import xlerobot_kitchen  # noqa: F401
     from xlerobot_kitchen.experts import ExpertConfig, ScriptedPnP

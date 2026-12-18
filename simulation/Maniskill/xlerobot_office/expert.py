@@ -53,11 +53,13 @@ class HandoverConfig:
     lift_dz: float = 0.06
     tip_clear: float = 0.004  # finger tips above the desk when grasping flat objects
     end_margin: float = 0.022  # grasp point (TCP) from the object end, flat objects
-    min_gap: float = 0.062  # TCP spacing along the object (gripper is 4.8 cm thick + clearance)
+    # TCP spacing along the object (gripper 4.8 cm thick + clearance; 6.2 cm left the eraser handover with
+    # 3-8 mm between the grippers once their full collision hulls counted)
+    min_gap: float = 0.074
     handover_x: tuple = (0.29, 0.33)  # robot frame, object centre
     handover_y: tuple = (-0.02, 0.02)
     handover_h: tuple = (0.06, 0.08)  # object bottom above the desk (flat objects)
-    stick_handover_h: tuple = (0.06, 0.075)  # glue stick bottom above the desk
+    stick_handover_h: tuple = (0.06, 0.075)  # object bottom above the desk
     # further out than for flat objects: the receiver's side grasp needs room to back off along its
     # approach (closer in, every pre-grasp folded the arm past its limits)
     stick_handover_x: tuple = (0.34, 0.38)
@@ -69,6 +71,18 @@ class HandoverConfig:
     marker_hang_pitches: tuple = (0, 5, 10, 15, 20)  # giver pitch at the handover: 0 = marker exactly upright
     marker_swing_speed: float = 0.4
     marker_max_tilt: float = 25.0  # deg from vertical at the handover
+    # upright handover receiver wrist roll candidates (40 deg: the tilted jaws no longer closed on the stick)
+    recv_rolls: tuple = (0.0, 0.35, -0.35, 0.5, -0.5)
+    predict_margin: float = 0.004  # extra clearance when the giver picks its roll from an FK prediction
+    release_open_clear: float = 0.004  # giver's opening moving jaw to the receiver's gripper
+    target_clear: float = 0.006  # receiver's gripper to the container (approach, release)
+    obj_clear: float = 0.004  # receiver's open jaw to the object at the grasp pose
+    close_clear: float = 0.002  # giver's closing jaw to the object / receiver after backing off
+    recv_clear: float = 0.008  # receiver wrist camera / fixed jaw to the giver's gripper hulls
+    stick_giver_rolls: tuple = (0.0, 0.4, -0.4, 0.8, -0.8)
+    stick_giver_depth: float = 0.095  # giver TCP along the approach (larger: holds the cap with the finger tips)
+    stick_giver_jaw: float = 0.08  # giver jaw angle holding the glue stick (for the FK clearance prediction)
+    camera_clear: float = 0.01  # receiver camera above the desk / container rim
     stick_release_clear: float = 0.006  # stick bottom above the cup rim at release (a longer drop bounced it out)
     stick_recv_margin: float = 0.012  # receiver: fixed pad 12 mm from the stick (4 mm: arm tracking error knocked it)
     recv_pitches: tuple = (25, 20, 30, 15, 35, 10, 5, 0)
@@ -82,6 +96,115 @@ class HandoverConfig:
     handover_tries: int = 6  # handover points sampled before giving up
     carry_speed: float = 0.6
     lift_speed: float = 0.5
+
+
+# Wrist camera module: in the Fixed_Jaw frame it sits at +z (2.2..8.9 cm), i.e. it sticks out sideways along
+# the closing-perpendicular axis. Top-down grippers that hand an object over side by side must point their
+# cameras away from each other, or the cameras collide (they are collision shapes since 2026-12-18).
+CAMERA_AWAY_MIN = 0.5
+
+
+_HULLS: dict = {}
+# fin-ray agent collision hulls per gripper link (link frames)
+JAW_HULLS = {"Fixed_Jaw": ("fixed_body", "fixed_finger", "wrist_camera"), "Moving_Jaw": ("moving_body", "moving_finger")}
+
+
+EDGE_STEP = 0.003  # m: hull edges sampled at this spacing for the clearance test
+
+
+def hull_from_points(v: np.ndarray):
+    """(surface points, plane normals, plane offsets) of the convex hull of ``v``. The points are the hull
+    vertices plus samples along its edges, so that edge-edge near misses are seen (vertices alone read an
+    edge crossing a rim edge as clear)."""
+    from scipy.spatial import ConvexHull
+
+    h = ConvexHull(v)
+    tri = h.simplices
+    e = np.unique(np.sort(np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [0, 2]]]), axis=1), axis=0)
+    pts = [v[h.vertices]]
+    for a, b in e:
+        k = int(np.linalg.norm(v[b] - v[a]) / EDGE_STEP)
+        if k > 0:
+            t = np.arange(1, k + 1)[:, None] / (k + 1)
+            pts.append(v[a] + t * (v[b] - v[a]))
+    eq = h.equations
+    return np.concatenate(pts), eq[:, :3], -eq[:, 3]
+
+
+def hull(name: str):
+    """Hull of the ``{name}_v040_hull.stl`` collision mesh (link frame), see ``hull_from_points``."""
+    if name not in _HULLS:
+        import trimesh
+        from xlerobot_kitchen.robot import HERE as KITCHEN
+
+        m = trimesh.load(KITCHEN / f"assets/gripper_v040/{name}_v040_hull.stl", force="mesh")
+        _HULLS[name] = hull_from_points(np.asarray(m.vertices))
+    return _HULLS[name]
+
+
+def camera_points() -> np.ndarray:
+    """Vertices of the wrist camera collision hull in the Fixed_Jaw frame."""
+    return hull("wrist_camera")[0]
+
+
+def hull_gap(a, b) -> float:
+    """Approximate clearance of two convex hulls given as (world vertices, normals, offsets): the largest
+    signed plane distance of each vertex of one to the other, minimised over both directions
+    (< 0: overlap; a lower bound of the true gap for face contacts, edge-edge contacts can read larger)."""
+    ca, cb = a[0].mean(0), b[0].mean(0)
+    far = np.linalg.norm(ca - cb) - np.linalg.norm(a[0] - ca, axis=1).max() - np.linalg.norm(b[0] - cb, axis=1).max()
+    if far > 0.03:
+        return far  # bounding spheres far apart (a lower bound, plenty for every clearance used)
+    gap = np.inf
+    for (va, _, _), (_, nb, db) in ((a, b), (b, a)):
+        gap = min(gap, float((va @ nb.T - db).max(1).min()))
+    return gap
+
+
+GRIP_LINKS = ("Wrist_Pitch_Roll", "Fixed_Jaw", "Moving_Jaw")  # links checked for clearance at the handover
+_LINK_HULLS: dict = {}
+
+
+def link_hulls(robot, link: str) -> list:
+    """Collision hulls (vertices, normals, offsets) of a link in its own frame, from the PhysX shapes."""
+    if link not in _LINK_HULLS:
+        out = []
+        for sh in robot.links_map[link]._objs[0].collision_shapes:
+            M = sh.local_pose.to_transformation_matrix()
+            out.append(hull_from_points((np.asarray(sh.vertices) * sh.scale) @ M[:3, :3].T + M[:3, 3]))
+        _LINK_HULLS[link] = out
+    return _LINK_HULLS[link]
+
+
+def interp(qa, qb, max_step: float = 0.03) -> list:
+    """Joint-space samples from ``qa`` (excluded) to ``qb`` (included), at most ``max_step`` rad apart."""
+    n = max(1, int(np.ceil(np.abs(np.asarray(qb) - qa).max() / max_step)))
+    return [qa + t * (qb - qa) for t in np.arange(1, n + 1) / n]
+
+
+def gripper_hulls_at(u, arm, q, jaw: float) -> list:
+    """World collision hulls of ``arm``'s wrist and gripper at qpos ``q`` and jaw angle ``jaw`` (FK; ``u``:
+    the office env)."""
+    R, sfx = u.agent.robot, ("" if arm == "right" else "_2")
+    F = u.ik[arm].fk(q)
+    rx = lambda a: sapien.Pose(q=[np.cos(a / 2), np.sin(a / 2), 0, 0])  # noqa: E731  joints turn about their x axis
+    j = R.joints_map["Jaw" + sfx]._objs[0]
+    w = R.joints_map["Wrist_Roll" + sfx]._objs[0]
+    poses = {"Fixed_Jaw": F, "Moving_Jaw": F * j.pose_in_parent * rx(jaw) * j.pose_in_child.inv(),
+             "Wrist_Pitch_Roll": F * w.pose_in_child * rx(-float(q[u.ik[arm].qidx[-1]])) * w.pose_in_parent.inv()}
+    return [world_hull(h, poses[ln].to_transformation_matrix()) for ln in GRIP_LINKS for h in link_hulls(R, ln)]
+
+
+def world_hull(h, M: np.ndarray):
+    """Hull ``h`` (name of an STL hull, or (vertices, normals, offsets)) moved by the 4x4 pose ``M``."""
+    v, n, d = hull(h) if isinstance(h, str) else h
+    vw, nw = v @ M[:3, :3].T + M[:3, 3], n @ M[:3, :3].T
+    return vw, nw, d + nw @ M[:3, 3]
+
+
+def camera_dir(yaw: float) -> np.ndarray:
+    """World direction of the wrist camera of a top-down gripper with closing axis at ``yaw``."""
+    return np.array([np.sin(yaw), -np.cos(yaw), 0.0])
 
 
 def _yaw_of_rot(R):
@@ -134,10 +257,13 @@ class ScriptedHandover:
         ax = R[:, i] * (1.0 if R[2, i] >= 0 else -1.0)
         return R @ (0.5 * (o.lo + o.hi)) + t, ax, float(e[i]), float(np.min(np.delete(e, i)))
 
-    def solve_td(self, arm, pos, yaw, tcp_local, q_init):
-        """Top-down IK; tries yaw and yaw + pi (the gripper is symmetric enough for these grasps)."""
+    def solve_td(self, arm, pos, yaw, tcp_local, q_init, camera_away=None):
+        """Top-down IK; tries yaw and yaw + pi (the gripper is symmetric enough for these grasps). With
+        ``camera_away`` (world xy direction) only the yaw whose wrist camera points that way is allowed."""
         best = None
         for y in (yaw, yaw + np.pi):
+            if camera_away is not None and camera_dir(y)[:2] @ np.asarray(camera_away)[:2] < CAMERA_AWAY_MIN:
+                continue
             q, ok, _ = self.u.ik[arm].solve(tool_pose(pos, top_down_rotation(y), tcp_local), q_init, restarts=3)
             if ok:
                 d = abs(_wrap(q[self.u.ik[arm].qidx[-1]] - q_init[self.u.ik[arm].qidx[-1]]))
@@ -159,12 +285,132 @@ class ScriptedHandover:
             q = q2
         return out
 
-    def ip_line(self, arm, pa, pb, pitch, tcp_local, q_init, step=0.025):
+    def jaw_hulls(self, arm) -> list:
+        """World collision hulls of ``arm``'s wrist and gripper as they are now in the sim."""
+        R, sfx = self.u.agent.robot, ("" if arm == "right" else "_2")
+        return [world_hull(h, R.links_map[ln + sfx].pose.sp.to_transformation_matrix())
+                for ln in GRIP_LINKS for h in link_hulls(R, ln)]
+
+    def gripper_hulls(self, arm, q, jaw: float) -> list:
+        return gripper_hulls_at(self.u, arm, q, jaw)
+
+    def receiver_gap(self, arm, q, others, jaw: float) -> float:
+        """Clearance of ``arm``'s gripper (jaw angle ``jaw``) at arm qpos ``q`` to the hulls ``others``."""
+        return min(hull_gap(a, b) for a in self.gripper_hulls(arm, q, jaw) for b in others)
+
+    def target_hull(self):
+        """World convex hull of the container (solid: a pen cup counts as a cylinder)."""
+        return hull_from_points(np.asarray(self.u.task_objs["target"].actor.get_first_collision_mesh(to_world_frame=True).vertices))
+
+    def plan_side_receive(self, Rv, r, tcp_r, q_cur, giver_hulls, clear=None):
+        """Receiver in-plane side grasp at TCP ``r`` over the wrist-roll candidates: the first whose
+        pre-grasp -> grasp path keeps the gripper (wrist camera included) ``recv_clear`` from the giver's
+        gripper hulls and the camera above the desk. Returns (plan, roll, gap); plan None if no candidate is
+        clear (then roll / gap of the best one; gap None if nothing is reachable)."""
+        cfg, ikr = self.cfg, self.u.ik[Rv]
+        clear = cfg.recv_clear if clear is None else clear
+        cont = [self.target_hull()]
+        best = (None, 0.0, None)
+        for roll in cfg.recv_rolls:
+            for back in (0.06, 0.045, 0.035):
+                p = ikr.plan_grasp(r, q_cur, back=back, pitches_deg=cfg.recv_pitches, roll=roll, tcp_local=tcp_r)
+                if p is None:
+                    continue
+                path = interp(q_cur, p["q_pre"]) + interp(p["q_pre"], p["q_grasp"], 0.01)
+                if min(self.camera_low(Rv, q) for q in path) - self.top < cfg.camera_clear:
+                    if self.debug:
+                        print("roll", roll, "back", back, "camera low", round(min(self.camera_low(Rv, q) for q in path) - self.top, 3))
+                    continue
+                # the container stands next to the handover spot: the tilted jaws swept into the pen cup
+                if min(self.receiver_gap(Rv, q, cont, cfg.stick_jaw_open) for q in path + [q_cur]) < cfg.target_clear:
+                    if self.debug:
+                        g = [round(1000 * self.receiver_gap(Rv, q, cont, cfg.stick_jaw_open), 1) for q in path + [q_cur]]
+                        print("roll", roll, "back", back, "container gaps", g)
+                    continue
+                gap = min(self.receiver_gap(Rv, q, giver_hulls, cfg.stick_jaw_open) for q in path)
+                # closing on the object (the moving jaw swings towards the giver for some rolls)
+                gap = min([gap] + [self.receiver_gap(Rv, p["q_grasp"], giver_hulls, a) for a in np.linspace(cfg.stick_jaw_open, 0.0, 4)[1:]])
+                if gap >= clear:
+                    return p, roll, gap
+                if best[2] is None or gap > best[2]:
+                    best = (None, roll, gap)
+        return best
+
+    def home_path(self, arm, q_from, hulls, jaw, clear) -> list:
+        """Waypoints from ``q_from`` home: straight in joint space, or (if that sweeps the gripper within
+        ``clear`` of ``hulls``) first a subset of joints, then the rest."""
+        qh, J = self.q_home, self.u.ik[arm].qidx
+        for S in ((), (3, 4), (1, 2), (1,), (2,), (0,)):
+            q_mid = q_from.copy()
+            q_mid[J[list(S)]] = qh[J[list(S)]]
+            wps = [q_mid, qh] if S else [qh]
+            pts = interp(q_from, q_mid) + interp(q_mid, qh) if S else interp(q_from, qh)
+            if min(self.receiver_gap(arm, q, hulls, jaw) for q in pts) >= clear:
+                self.diag[f"{arm}_home_via"] = list(S)
+                return wps
+        self.diag[f"{arm}_home_via"] = "none clear"
+        return [qh]
+
+    def pick_hull(self):
+        """World convex hull of the object being handed over."""
+        return hull_from_points(np.asarray(self.u.task_objs["pick"].actor.get_first_collision_mesh(to_world_frame=True).vertices))
+
+    def _giver_home(self, G, away, q0, rh):
+        """Giver back home after letting go (receiver hulls ``rh``). After backing off the object (``away``
+        waypoints) it closes its jaw where it is if the closing fingers miss the object, then goes home: the
+        wide open fin-ray jaw swept into the receiver's gripper on the way home and knocked the object out of
+        its grasp (eraser, right giver: 0/12). Without a back-off, or if closing would touch the object, the
+        jaw stays open until home (closing next to the object dragged it out of the receiver's grasp)."""
+        cfg = self.cfg
+        if away is not None:
+            self._run_segment({G: away}, {}, speed=0.6)
+        q_end = self.q_cmd.copy()
+        cur = float(self.qpos()[JAW[G]])
+        sweep = np.linspace(cur, cfg.jaw_closed, 5)[1:]
+        obj = [self.pick_hull()]
+        if away is not None:
+            # close as far as the fingers stay clear of the object and the receiver (fully if possible)
+            a_ok = cur
+            for a in sweep:
+                if self.receiver_gap(G, q_end, obj + rh, a) < cfg.close_clear:
+                    break
+                a_ok = a
+            if a_ok < cur - 0.05:
+                self._run_segment({G: [q_end]}, {G: a_ok}, "close")
+            self._run_segment({G: self.home_path(G, q_end, rh, a_ok, cfg.release_open_clear)}, {})
+            if a_ok > cfg.jaw_closed + 1e-3:
+                self._run_segment({G: [q0]}, {G: cfg.jaw_closed}, "close")
+            self.diag["giver_home"] = "closed" if a_ok <= cfg.jaw_closed + 1e-3 else f"part {a_ok:.2f}"
+            return
+        # no back-off: the open jaw goes home along a path that keeps it off the receiver
+        self._run_segment({G: self.home_path(G, q_end, rh, cur, cfg.release_open_clear)}, {})
+        self._run_segment({G: [q0]}, {G: cfg.jaw_closed}, "close")
+        self.diag["giver_home"] = "open"
+
+    def giver_release_open(self, G, qg, Rv) -> float:
+        """Widest jaw opening (from jaw_open down) whose swing keeps the giver's gripper clear of the
+        receiver's gripper (the moving jaw of a fin-ray gripper swings ~4 cm at full opening)."""
+        cfg = self.cfg
+        rh = self.jaw_hulls(Rv)
+        cur = float(self.qpos()[JAW[G]])
+        for a in (cfg.jaw_open, 1.2, 0.9, 0.6, 0.4, 0.25, cur + 0.15):
+            sweep = np.linspace(cur, a, 5)[1:]
+            if min(hull_gap(x, y) for j in sweep for x in self.gripper_hulls(G, qg, j) for y in rh) >= cfg.release_open_clear:
+                return a
+        return cur + 0.15
+
+    def camera_low(self, arm, q) -> float:
+        """Lowest world z of ``arm``'s wrist camera at qpos ``q``."""
+        M = self.u.ik[arm].fk(q).to_transformation_matrix()
+        return float((camera_points() @ M[:3, :3].T + M[:3, 3])[:, 2].min())
+
+    def ip_line(self, arm, pa, pb, pitch, tcp_local, q_init, step=0.025, roll=0.0):
         """In-plane waypoints (fixed pitch) with the TCP on a straight line (None if infeasible)."""
         n = max(1, int(np.ceil(np.linalg.norm(np.asarray(pb) - pa) / step)))
         out, q = [], q_init
         for i in range(1, n + 1):
-            q2, _, _ = self.u.ik[arm].solve_grasp(pa + i / n * (np.asarray(pb) - pa), q, pitches_deg=(pitch,), tcp_local=tcp_local)
+            q2, _, _ = self.u.ik[arm].solve_grasp(pa + i / n * (np.asarray(pb) - pa), q, pitches_deg=(pitch,), roll=roll,
+                                                  tcp_local=tcp_local)
             if q2 is None:
                 return None
             out.append(q2)
@@ -175,7 +421,7 @@ class ScriptedHandover:
         R = self.u.ik[arm].fk(q).to_transformation_matrix()[:3, :3]
         return float(np.degrees(np.arcsin(np.clip(R[2, 1], -1, 1))))  # approach = -y, pitch down
 
-    def ip_cart(self, arm, qa, qb, tcp_local, step=0.025):
+    def ip_cart(self, arm, qa, qb, tcp_local, step=0.025, roll=0.0):
         """Waypoints from qa to qb with the TCP on a straight line and the pitch blended (in-plane IK).
         Falls back to the direct joint move if an intermediate point has no solution."""
         ik = self.u.ik[arm]
@@ -186,7 +432,7 @@ class ScriptedHandover:
         for i in range(1, n):
             t = i / n
             pd = da + t * (db - da)
-            q2, _, _ = ik.solve_grasp(pa + t * (pb - pa), q, pitches_deg=(pd, pd - 10, pd + 10, pd - 20, pd + 20), tcp_local=tcp_local)
+            q2, _, _ = ik.solve_grasp(pa + t * (pb - pa), q, pitches_deg=(pd, pd - 10, pd + 10, pd - 20, pd + 20), roll=roll, tcp_local=tcp_local)
             if q2 is None:
                 return [qb]
             out.append(q2)
@@ -201,6 +447,7 @@ class ScriptedHandover:
     def _run_segment(self, moves: dict, jaws: dict, kind="move", speed=1.0):
         """moves: {arm: [full-qpos waypoints]}; jaws: {arm: target}. Executes until all arrive."""
         u, cfg = self.u, self.cfg
+        self.marks.append((self.steps, f"{len(self.marks)}:{kind}:{','.join(moves) or '-'}/{','.join(jaws) or '-'}"))
         start = self.q_cmd.copy()
         paths = {}
         n = cfg.min_segment_steps
@@ -243,7 +490,7 @@ class ScriptedHandover:
         return q_full
 
     # ------------------------------------------------------------------ main
-    def run(self, max_steps: int = 900):
+    def run(self, max_steps: int = 1200):
         self.max_steps, self.steps, self.info = max_steps, 0, {}
         cfg, rng = self.cfg, self.rng
         self.speed = cfg.max_joint_speed * rng.uniform(*cfg.speed_range) / CONTROL_FREQ
@@ -252,6 +499,9 @@ class ScriptedHandover:
         self.finger_tip = FINRAY_TIP_Y if getattr(self.u.agent, "jaw_lower", 0.0) < 0 else FINGER_TIP_Y
         self.q_cmd = self.qpos()
         self.q_home = self.q_cmd.copy()
+        self.marks = []  # (step, segment) for diagnostics
+        self.debug = getattr(self, "debug", False)
+        self.giver_roll = 0.0  # wrist roll of the giver's in-plane grasp (upright handovers)
         try:
             for _ in range(cfg.observe_steps + rng.randint(0, 6)):
                 self._step(self.q_cmd)
@@ -266,10 +516,13 @@ class ScriptedHandover:
             return False, self.steps, "timeout"
         if not ok:
             return False, self.steps, self.reason
-        for _ in range(cfg.final_settle_steps):
-            self._step(self.q_cmd)
-            if bool(self.info["success"][0]):
-                return True, self.steps, "ok"
+        try:
+            for _ in range(cfg.final_settle_steps):
+                self._step(self.q_cmd)
+                if bool(self.info["success"][0]):
+                    return True, self.steps, "ok"
+        except TimeoutError:
+            pass
         info = {k: bool(v[0]) for k, v in self.info.items() if hasattr(v, "__len__")}
         self.diag["final"] = info
         return False, self.steps, "not placed" if not info.get("in_target") else ("no handover" if not info.get("handed_over") else "not settled")
@@ -312,6 +565,9 @@ class ScriptedHandover:
                     cands.append((abs(turn), e, yaw_close + k * np.pi, turn))
         plan = None
         for _, e, yaw_g, turn in sorted(cands, key=lambda c_: c_[0]):
+            # wrist cameras stick out 6.5 cm along the object at the handover: the giver's must point to its own side
+            if camera_dir(yaw_g + turn) @ y_dir < CAMERA_AWAY_MIN:
+                continue
             g = c + e * d * ax
             g[2] = self.top + zt
             g += nz
@@ -353,25 +609,62 @@ class ScriptedHandover:
         tcp_r = tcp_for_width(W, cfg.recv_margin, cfg.recv_depth)
         yaw_rc = np.arctan2(ax2[1], ax2[0]) + np.pi / 2
         q_cur = self.q_cmd.copy()
-        qr, yaw_r_g = self.solve_td(Rv, r, yaw_rc, tcp_r, q_cur)
+        qr, yaw_r_g = self.solve_td(Rv, r, yaw_rc, tcp_r, q_cur, camera_away=-y_dir)
         if qr is None:
             self.reason = "receiver grasp unreachable"
             return False
         # pre-grasp: from above if the arm still reaches there, else sideways from beyond the object's
         # end (the open jaws straddle the object as the gripper slides in along its axis)
         q_rh = None
+        # Approach: joint-space swing to a via point, then a straight TCP line through the pre-grasp down to
+        # the grasp (a joint-space move swung the fixed finger into the object). Candidates: pre-grasp above
+        # or beside the object's free end, via = the pre-grasp or a point higher / further out from it.
+        x_dir = np.array([np.cos(yaw_r), np.sin(yaw_r), 0.0])  # robot forward
+        legs = []
         for pre in [r + [0, 0, dz] for dz in (cfg.hover_dz, 0.04, 0.025)] + [r - e2 * ax2 * k + [0, 0, 0.008] for k in (0.06, 0.045)]:
             q_rh, ok, _ = u.ik[Rv].solve(tool_pose(pre, top_down_rotation(yaw_r_g), tcp_r), qr, restarts=3)
-            if ok:
-                self.diag["receiver_pre"] = "above" if pre[2] > r[2] + 0.02 else "side"
-                break
-            q_rh = None
-        if q_rh is None:
+            descent = self.td_line(Rv, pre, r, yaw_r_g, yaw_r_g, tcp_r, q_rh, step=0.01) if ok else None
+            if descent is None:
+                continue
+            kind = "above" if pre[2] > r[2] + 0.02 else "side"
+            legs.append((q_rh, descent, kind))
+            for off in ([0, 0, 0.04], -0.05 * y_dir, -0.05 * y_dir + [0, 0, 0.03], -0.05 * x_dir):
+                via = self.td_line(Rv, pre, pre + np.asarray(off), yaw_r_g, yaw_r_g, tcp_r, q_rh, step=0.01)
+                if via is not None:
+                    legs.append((via[-1], via[::-1][1:] + [q_rh] + descent, kind + "+via"))
+        if not legs:
             self.reason = "receiver pre-grasp unreachable"
             return False
         self.diag["handover_obj_tilt_deg"] = round(float(np.degrees(np.arcsin(abs(ax2[2])))), 1)
-        self._run_segment({Rv: [q_rh]}, {Rv: o_})
-        self._run_segment({Rv: [qr]}, {Rv: o_})
+        # jaw opening: the widest whose moving jaw stays clear of the giver's gripper on the way in and
+        # still clears the object at the grasp (the full swing hit the giver's moving jaw)
+        gh, obj = self.jaw_hulls(G), [self.pick_hull()]
+        o_r, best = None, -np.inf
+        for q1, line, kind in legs:
+            swing = interp(q_cur, q1)
+            for a in (o_, 1.2, 0.9, 0.7, 0.55):
+                if self.debug:
+                    print("via", kind, np.round((u.ik[Rv].fk(q1) * tcp_r).p - r, 2), a, "obj swing",
+                          round(1000 * min(self.receiver_gap(Rv, q, obj, a) for q in swing), 1), "line",
+                          [round(1000 * self.receiver_gap(Rv, q, obj, a), 1) for q in line[:-1]])
+                if min(self.receiver_gap(Rv, q, obj, a) for q in swing + line[:-1]) < cfg.obj_clear:
+                    continue  # the open jaws must clear the object on the way and straddle it all the way down
+                gap = min(self.receiver_gap(Rv, q, gh, a) for q in swing + line)
+                best = max(best, gap)
+                if gap >= cfg.recv_clear:
+                    o_r = a
+                    break
+            if o_r is not None:
+                break
+        if o_r is None:
+            self.reason = "receiver would hit the giver's gripper"
+            self.diag["receiver_gap_mm"] = round(1000 * best, 1)
+            return False
+        self.diag["receiver_open"] = o_r
+        self.diag["receiver_pre"] = kind
+        qr = line[-1]
+        self._run_segment({Rv: [q1]}, {Rv: o_r})
+        self._run_segment({Rv: line}, {Rv: o_r}, speed=0.5)
         self._run_segment({Rv: [qr]}, {Rv: c_}, "close")
         if not u.grasped_by(o.actor, Rv):
             self.reason = "receiver did not get the object"
@@ -382,17 +675,18 @@ class ScriptedHandover:
         # grasp whenever no "up" move was reachable: eraser with the left giver 0/16)
         qg_now = self.q_cmd.copy()
         tcp_now = (u.ik[G].fk(qg_now) * tcp_g).p
+        o_g = self.giver_release_open(G, qg_now, Rv)
+        self.diag["giver_open"] = round(o_g, 2)
+        rh = self.jaw_hulls(Rv)
         away = None
         for off in [np.array([0, 0, dz]) for dz in (0.05, 0.035, 0.02)] + [0.05 * y_dir + [0, 0, 0.01], 0.05 * y_dir]:
             away = self.td_line(G, tcp_now, tcp_now + off, yaw_gh, yaw_gh, tcp_g, qg_now, step=0.01)
-            if away is not None:
+            if away is not None and min(self.receiver_gap(G, q, rh, o_g) for q in away) >= cfg.release_open_clear:
                 break
+            away = None
         self.diag["giver_retreat"] = "none" if away is None else ("up" if off[2] > 0.015 and np.linalg.norm(off[:2]) < 1e-6 else "side")
-        self._run_segment({G: [qg_now]}, {G: o_}, "open")
-        if away is not None:
-            self._run_segment({G: away}, {}, speed=0.6)
-        self._run_segment({G: [q0]}, {})
-        self._run_segment({G: [q0]}, {G: c_}, "close")
+        self._run_segment({G: [qg_now]}, {G: o_g}, "open")
+        self._giver_home(G, away, q0, rh)
         if not u.grasped_by(o.actor, Rv):
             self.reason = "receiver dropped the object at the handover"
             return False
@@ -482,36 +776,59 @@ class ScriptedHandover:
         Hs, Ws = o.hi[2] - o.lo[2], o.hi[0] - o.lo[0]
         q0 = self.qpos()
         noise = lambda: rng.uniform(-cfg.pos_noise, cfg.pos_noise, 3) * [1, 1, 0]  # noqa: E731
-        tcp_g = tcp_for_width(Ws, 0.004, 0.082)
+        tcp_g = tcp_for_width(Ws, 0.004, cfg.stick_giver_depth)
         g = c + (Hs / 2 - cfg.stick_top_grasp) * up_ax + noise()
         # In-plane grasp of the cap end, as steep as reachable (top-down is out of reach this high).
         # Keeping the pitch while lifting and carrying keeps the stick upright in the gripper.
         ikg = u.ik[G]
-        grasp = ikg.plan_grasp(g, q0, back=0.06, pitches_deg=cfg.stick_pitches, tcp_local=tcp_g)
-        if grasp is None:
-            self.reason = "giver grasp unreachable"
-            return False
-        qg, q_hover, pg = grasp["q_grasp"], grasp["q_pre"], grasp["pitch"]
-        lift = self.ip_line(G, g, g + [0, 0, 0.05], pg, tcp_g, qg)
-        if lift is None:
-            self.reason = "giver lift unreachable"
-            return False
-        # handover: stick bottom at the chosen height (lower if the arm does not reach)
-        carry = None
+        # handover spot (bottom height lowered if the arm does not reach it)
+        spots = []
         for _ in range(cfg.handover_tries):
             hc_r = np.array([rng.uniform(*cfg.stick_handover_x), rng.uniform(*cfg.handover_y)])
             bottom_h = rng.uniform(*cfg.stick_handover_h)
-            for dh in (0.0, -0.01, -0.02):
-                g_h = np.r_[u.to_world(hc_r), self.top + bottom_h + dh + Hs - cfg.stick_top_grasp]
-                carry = self.ip_line(G, g + [0, 0, 0.05], g_h, pg, tcp_g, lift[-1])
+            spots.append([np.r_[u.to_world(hc_r), self.top + bottom_h + dh + Hs - cfg.stick_top_grasp] for dh in (0.0, -0.01, -0.02)])
+        # giver wrist roll (at this steep pitch ~ the yaw of its closing axis): the one whose gripper at the
+        # handover leaves the receiver's side grasp (and its wrist camera) clear, predicted by FK
+        tcp_r = tcp_for_width(Ws, cfg.stick_recv_margin, 0.082)
+        drop = (Hs - cfg.stick_top_grasp - cfg.stick_recv_h) * np.array([0.0, 0.0, 1.0])
+        best, reason = None, "giver grasp unreachable"
+        for groll in cfg.stick_giver_rolls:
+            grasp = ikg.plan_grasp(g, q0, back=0.06, pitches_deg=cfg.stick_pitches, roll=groll, tcp_local=tcp_g)
+            if grasp is None:
+                continue
+            qg, pg = grasp["q_grasp"], grasp["pitch"]
+            lift = self.ip_line(G, g, g + [0, 0, 0.05], pg, tcp_g, qg, roll=groll)
+            if lift is None:
+                reason = "giver lift unreachable"
+                continue
+            carry = None
+            for cands in spots:
+                for g_h in cands:
+                    carry = self.ip_line(G, g + [0, 0, 0.05], g_h, pg, tcp_g, lift[-1], roll=groll)
+                    if carry is not None:
+                        break
                 if carry is not None:
                     break
-            if carry is not None:
+            if carry is None:
+                reason = "giver handover pose unreachable"
+                continue
+            gh = self.gripper_hulls(G, carry[-1], cfg.stick_giver_jaw)
+            # predicted with extra margin: the real stick sits a few mm off in the giver's grasp
+            plan, _, gap = self.plan_side_receive(u.receiver, g_h - drop, tcp_r, q0, gh, cfg.recv_clear + cfg.predict_margin)
+            if gap is None:
+                reason = "receiver side grasp blocked (container / desk)"
+            if gap is not None and (best is None or gap > best[0]):
+                best = (gap, groll, grasp, lift, carry)
+            if plan is not None:
                 break
-        if carry is None:
-            self.reason = "giver handover pose unreachable"
+        if best is None:
+            self.reason = reason
             return False
+        _, groll, grasp, lift, carry = best
+        self.giver_roll = groll
+        qg, q_hover, pg = grasp["q_grasp"], grasp["q_pre"], grasp["pitch"]
         self.diag["giver_pitch"] = pg
+        self.diag["giver_roll_deg"] = round(float(np.degrees(groll)))
 
         o_, c_ = cfg.jaw_open, cfg.jaw_closed
         self._run_segment({G: [q_hover]}, {G: o_})
@@ -541,21 +858,26 @@ class ScriptedHandover:
         ikr = u.ik[Rv]
         # pitch: the first (preferred order) for which both the grasp and a pre-grasp backed off along
         # the approach are reachable (a near-horizontal approach backs into the folded-arm limits)
-        plan = None
-        for back in (0.06, 0.045, 0.035):
-            plan = ikr.plan_grasp(r, q_cur, back=back, pitches_deg=cfg.recv_pitches, tcp_local=tcp_r)
-            if plan is not None:
-                break
-        if plan is None:
+        # wrist roll: the wrist camera sticks out ~6.5 cm on the upper side of an in-plane grasp and ran
+        # into the giver's gripper holding the top; tilt it to the side, away from the giver's gripper
+        # (camera straight down is in the wrist-roll dead band)
+        plan, roll, gap = self.plan_side_receive(Rv, r, tcp_r, q_cur, self.jaw_hulls(G))
+        if gap is None:
             self.reason = "receiver pre-grasp unreachable"
             return False
+        if plan is None:
+            self.reason = "receiver would hit the giver's gripper"
+            self.diag["receiver_gap_mm"] = round(1000 * gap, 1)
+            return False
         qr, pr, q_pre = plan["q_grasp"], plan["pitch"], plan["q_pre"]
+        self.diag["receiver_roll_deg"] = round(float(np.degrees(roll)))
+        self.diag["receiver_gap_mm"] = round(1000 * gap, 1)
         self.diag["receiver_pitch"] = pr
         self.diag["stick_tilt_deg"] = round(float(np.degrees(np.arccos(np.clip(up2[2], -1, 1)))), 1)
         o_s = cfg.stick_jaw_open
         self._run_segment({Rv: [self.q_cmd.copy()]}, {Rv: o_s}, "open")
-        self._run_segment({Rv: self.ip_cart(Rv, self.q_cmd.copy(), q_pre, tcp_r)}, {}, speed=0.7)
-        self._run_segment({Rv: self.ip_cart(Rv, q_pre, qr, tcp_r, step=0.01)}, {}, speed=0.4)
+        self._run_segment({Rv: self.ip_cart(Rv, self.q_cmd.copy(), q_pre, tcp_r, roll=roll)}, {}, speed=0.7)
+        self._run_segment({Rv: self.ip_cart(Rv, q_pre, qr, tcp_r, step=0.01, roll=roll)}, {}, speed=0.4)
         self._run_segment({Rv: [qr]}, {Rv: c_}, "close")
         if not u.grasped_by(o.actor, Rv):
             self.reason = "receiver did not get the object"
@@ -566,16 +888,19 @@ class ScriptedHandover:
         tcp_now = (u.ik[G].fk(qg_now) * tcp_g).p
         # open only enough to let go: a full swing of the moving jaw knocked the object out of the receiver's
         # grasp (eraser, left giver: 9/16 dropped at the handover)
-        self._run_segment({G: [qg_now]}, {G: o_}, "open")
+        o_g = self.giver_release_open(G, qg_now, Rv)
+        self.diag["giver_open"] = round(o_g, 2)
+        self._run_segment({G: [qg_now]}, {G: o_g}, "open")
         q_up = None
         for dz in (0.04, 0.025):
-            q_up, _, _ = u.ik[G].solve_grasp(tcp_now + [0, 0, dz], qg_now, pitches_deg=(pg, pg - 5, pg - 10), tcp_local=tcp_g)
+            q_up, _, _ = u.ik[G].solve_grasp(tcp_now + [0, 0, dz], qg_now, pitches_deg=(pg, pg - 5, pg - 10), roll=self.giver_roll,
+                                             tcp_local=tcp_g)
             if q_up is not None:
                 break
-        if q_up is not None:
-            self._run_segment({G: [q_up]}, {})
-        self._run_segment({G: [q0]}, {})  # jaw open until home (see _run_flat)
-        self._run_segment({G: [q0]}, {G: c_}, "close")
+        rh = self.jaw_hulls(Rv)
+        if q_up is not None and self.receiver_gap(G, q_up, rh, o_g) < cfg.release_open_clear:
+            q_up = None
+        self._giver_home(G, None if q_up is None else [q_up], q0, rh)
         if not u.grasped_by(o.actor, Rv):
             self.reason = "receiver dropped the object at the handover"
             return False
@@ -588,23 +913,51 @@ class ScriptedHandover:
         c3, up3, _, _ = self.hang_axis()
         bottom = c3 - Hs / 2 * up3
         rel = bottom - T_tool.p  # stick bottom from the TCP
-        z_bottom = self.top + t.height + cfg.stick_release_clear
-        goal = np.array([tc[0], tc[1], z_bottom]) - rel
-        q_over, p_over, _ = ikr.solve_grasp(goal + [0, 0, 0.04], qr_now, pitches_deg=(pr, pr - 10, pr + 10, pr + 20), tcp_local=tcp_r)
-        q_rel, _, _ = ikr.solve_grasp(goal, q_over if q_over is not None else qr_now, pitches_deg=(p_over or pr,), tcp_local=tcp_r)
+        rim = self.top + t.height
+        z_bottom = rim + cfg.stick_release_clear
+        q_over = q_rel = None
+        cont = [self.target_hull()]
+        jaw_now = float(self.qpos()[JAW[Rv]])
+        for _ in range(5):  # raise the release until the (tilted) jaws and camera clear the container
+            goal = np.array([tc[0], tc[1], z_bottom]) - rel
+            q_over, p_over, _ = ikr.solve_grasp(goal + [0, 0, 0.04], qr_now, pitches_deg=(pr, pr - 10, pr + 10, pr + 20), roll=roll, tcp_local=tcp_r)
+            q_rel, _, _ = ikr.solve_grasp(goal, q_over if q_over is not None else qr_now, pitches_deg=(p_over or pr,), roll=roll, tcp_local=tcp_r)
+            if q_over is None or q_rel is None:
+                break
+            # opening swings the moving jaw: check the release pose at the closed and the open jaw
+            short = cfg.target_clear - min(self.receiver_gap(Rv, q_rel, cont, a) for a in (jaw_now, cfg.jaw_open))
+            if short <= 0:
+                break
+            z_bottom += short + 0.003
+            q_rel = None
         if q_over is None or q_rel is None:
             self.reason = "container release unreachable"
             return False
-        q_lift, _, _ = ikr.solve_grasp(T_tool.p + [0, 0, 0.04], qr_now, pitches_deg=(pr,), tcp_local=tcp_r)
+        self.diag["release_drop_cm"] = round(100 * (z_bottom - rim), 1)
+        q_lift, _, _ = ikr.solve_grasp(T_tool.p + [0, 0, 0.04], qr_now, pitches_deg=(pr,), roll=roll, tcp_local=tcp_r)
         if q_lift is not None:
             self._run_segment({Rv: [q_lift]}, {}, speed=cfg.lift_speed)
         self._run_segment({Rv: [q_over]}, {}, speed=cfg.carry_speed)
         self._run_segment({Rv: [q_rel]}, {}, speed=cfg.carry_speed)
         self._run_segment({Rv: [q_rel]}, {Rv: o_}, "open")
-        q_back = ikr.solve_line(goal, -np.asarray(ikr.fk(q_rel).to_transformation_matrix()[:3, 1]), p_over, q_rel, back=0.06, tcp_local=tcp_r)
+        # leave: straight up out of the container if reachable (backing off sideways swept the tilted fingers
+        # into the pen cup rim), else back along the approach; the jaw closes once clear of the container
+        q_back = None
+        for dz in (0.06, 0.04, 0.025):
+            q_back = self.ip_line(Rv, goal, goal + [0, 0, dz], p_over, tcp_r, q_rel, step=0.01, roll=roll)
+            if q_back is not None:
+                break
+        if q_back is None:
+            q_back = ikr.solve_line(goal, -np.asarray(ikr.fk(q_rel).to_transformation_matrix()[:3, 1]), p_over, q_rel, back=0.06,
+                                    roll=roll, tcp_local=tcp_r)
+            q_back = None if q_back is None else [q_back]
         if q_back is not None:
-            self._run_segment({Rv: [q_back]}, {})
-        self._run_segment({Rv: [self.q_home]}, {Rv: c_})
+            self._run_segment({Rv: q_back}, {})
+        # avoid the container and the object now standing in it (a marker sticks out 4 cm above the pen cup rim:
+        # the gripper swept over it on the way home and tipped the cup); double margin for the arm lagging the
+        # commanded joint path on the long move home
+        self._run_segment({Rv: self.home_path(Rv, self.q_cmd.copy(), cont + [self.pick_hull()], cfg.jaw_open, 2 * cfg.target_clear)}, {})
+        self._run_segment({Rv: [self.q_home]}, {Rv: c_}, "close")
         return True
 
     # ------------------------------------------------------------------ marker -> pen cup

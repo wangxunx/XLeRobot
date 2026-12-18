@@ -111,6 +111,15 @@ def _finray_collisions(src: str) -> str:
     assert n == 2, n
     src, n = re.subn(mesh_block("meshes/Moving_Jaw_part3.ply"), "", src)
     assert n == 2, n
+    # parts of the real gripper that were visual-only / bigger than the stock hulls: the wrist camera module
+    # (sticks out 6.5 cm sideways) and the printed jaw bodies. Without them the receiving gripper's camera
+    # passed through the giving gripper's fingers at the handover (collision shapes still >= 9 mm apart).
+    for jaw, extra in (("Fixed_Jaw", ("fixed_body_v040_hull.stl", "wrist_camera_v040_hull.stl")),
+                       ("Moving_Jaw", ("moving_body_v040_hull.stl",))):
+        for suffix in ("", "_2"):
+            cols = "".join(hull.format(f) for f in extra)
+            src, n = re.subn(rf'(<link name="{jaw}{suffix}">.*?)(\s*</link>)', lambda m: m.group(1) + cols + m.group(2), src, count=1, flags=re.S)
+            assert n == 1, (jaw, suffix)
     # looks as on the real 0.4.0 gripper: black printed jaws, white fin-ray ribs, black textured finger skins
     # (scripts/build_gripper_v040_colors.py); the stock "white" material is a 0.3 grey
     def vis(name, mesh, rgba):

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import json
 import time
@@ -16,7 +17,7 @@ import gymnasium as gym
 import numpy as np
 
 import xlerobot_office  # noqa: F401
-from xlerobot_office.expert import ScriptedHandover
+from xlerobot_office.expert import HandoverConfig, ScriptedHandover
 
 
 class FrameRecorder(gym.Wrapper):
@@ -38,6 +39,39 @@ class FrameRecorder(gym.Wrapper):
         return out
 
 
+ARM_LINKS = ("Rotation_Pitch", "Upper_Arm", "Lower_Arm", "Wrist_Pitch_Roll", "Fixed_Jaw", "Moving_Jaw")
+
+
+class ContactMonitor(gym.Wrapper):
+    """Max contact impulse per (arm link, other body) pair, other = the other arm or anything but the object
+    being handed over (desk, container, ...): the arms should never touch each other or the scene."""
+
+    def __init__(self, env, min_impulse=1e-4):
+        super().__init__(env)
+        self.min_impulse, self.pairs, self.first, self.n = min_impulse, {}, {}, 0
+
+    def step(self, a):
+        out = self.env.step(a)
+        self.n += 1
+        u = self.env.unwrapped
+        for c in u.scene.px.get_contacts():
+            n = [b.entity.name for b in c.bodies]
+            arm = [x.removesuffix("_2") in ARM_LINKS for x in n]
+            if not any(arm) or any(x.endswith("_pick") for x in n):
+                continue
+            if all(arm) and n[0].endswith("_2") == n[1].endswith("_2"):
+                continue  # same arm
+            imp = sum(float(np.linalg.norm(p.impulse)) for p in c.points)
+            if imp > self.min_impulse:
+                # collision shape index on the link (Fixed_Jaw: 0 stock, 1 finger, 2 printed body, 3 wrist camera)
+                n = [f"{x}#{list(bd.collision_shapes).index(sh)}" if ar else x
+                     for x, ar, bd, sh in zip(n, arm, c.bodies, c.shapes)]
+                key = "|".join(sorted(n))
+                self.pairs[key] = round(max(self.pairs.get(key, 0.0), imp), 4)
+                self.first.setdefault(key, self.n)
+        return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--env", default="XLeOffice-HandoverBox-v1")
@@ -46,6 +80,8 @@ def main():
     ap.add_argument("--video", type=int, default=0, help="record the first N episodes")
     ap.add_argument("--out", default="/tmp/office_expert")
     ap.add_argument("--giver", default="random")
+    ap.add_argument("--cfg", nargs="*", default=[], help="HandoverConfig overrides key=value (python literal)")
+    ap.add_argument("--contacts", action="store_true", help="report arm contacts with the other arm / scene")
     ap.add_argument("--objects", default=None, help="comma list of pick categories (default: the task's)")
     args = ap.parse_args()
     out = Path(args.out)
@@ -58,17 +94,24 @@ def main():
                        render_mode="rgb_array" if rec else None, render_backend="gpu" if rec else "none",
                        control_mode="pd_joint_pos_dual_arm", background=None, giver=args.giver,
                        pick_groups=args.objects.split(",") if args.objects else None)
+        if args.contacts:
+            env = mon = ContactMonitor(env)
         if rec:
             env = FrameRecorder(env)
         t0 = time.time()
         env.reset(seed=seed, options=dict(reconfigure=True))
         u = env.unwrapped
         meta = u.episode_metadata()
-        ex = ScriptedHandover(env, np.random.RandomState(seed))
+        cfg = HandoverConfig(**{k: ast.literal_eval(v) for k, v in (kv.split("=", 1) for kv in args.cfg)})
+        ex = ScriptedHandover(env, np.random.RandomState(seed), cfg)
         ok, steps, reason = ex.run()
         stats[reason] += 1
         row = dict(seed=seed, ok=ok, reason=reason, steps=steps, secs=round(time.time() - t0, 1), giver=meta["giver"],
                    obj=meta["objects"]["pick"]["category"], diag=ex.diag)
+        if args.contacts:
+            # with the expert segment running at the first contact
+            seg = lambda n: max((m for m in ex.marks if m[0] < n), default=(0, "?"))[1]  # noqa: E731
+            row["contacts"] = {k: [v, seg(mon.first[k])] for k, v in mon.pairs.items()}
         rows.append(row)
         print(json.dumps(row), flush=True)
         if rec and env.frames:

@@ -55,6 +55,7 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
     TARGET_Y = (0.13, 0.24)
     PICK_YAW_RANGE = np.pi  # flat objects: any yaw (upright glue stick: irrelevant)
     TARGET_READY_CLEAR = 0.0  # min horizontal distance of the container from the receiver's ready TCP
+    TARGET_READY_GAP = 0.0  # min clearance of the container to the receiver's ready gripper (hulls)
 
     def __init__(self, *args, giver="random", pick_groups=None, **kwargs):
         self.giver_mode = giver
@@ -123,6 +124,17 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
         for i, o in enumerate(self.task_objs.values()):
             o.actor.set_pose(Pose.create_from_pq(p=torch.tensor([[0.0, 0.0, PARK_Z - i]])))
 
+    def _ready_gap(self, obj, wxy, yaw, q0) -> float:
+        """Clearance of the receiver's ready gripper (closed or opened for the grasp) to ``obj`` placed at
+        (``wxy``, ``yaw``) on the desk (convex hulls)."""
+        from xlerobot_office.expert import gripper_hulls_at, hull_from_points, hull_gap
+
+        v = np.asarray(obj.actor.get_first_collision_mesh(to_world_frame=False).vertices)
+        c, s = np.cos(yaw), np.sin(yaw)
+        v = v @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]).T + [wxy[0], wxy[1], self.desk_top_z - obj.lo[2] + 0.002]
+        h = hull_from_points(v)
+        return min(hull_gap(g, h) for a in (0.0, 1.0) for g in gripper_hulls_at(self, self.receiver, q0, a))
+
     def _set_pose(self, obj, wxy, yaw):
         p = torch.tensor([[wxy[0], wxy[1], self.desk_top_z - obj.lo[2] + 0.002]], dtype=torch.float32)
         obj.actor.set_pose(Pose.create_from_pq(p=p, q=torch.tensor(np.array([yaw_quat(yaw)]), dtype=torch.float32)))
@@ -157,6 +169,8 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
                 continue
             if self.TARGET_READY_CLEAR and np.linalg.norm(twxy - self.ik[self.receiver].tcp(q0)[:2]) < self.TARGET_READY_CLEAR:
                 continue  # tall container right under the receiver's ready gripper: opening the jaw knocks it over
+            if self.TARGET_READY_GAP and self._ready_gap(target, twxy, tyaw, q0) < self.TARGET_READY_GAP:
+                continue
             if not self.release_ok(self.release_tcp(twxy), tyaw, q0):
                 continue
             # object on the giver side, clear of the container
@@ -281,6 +295,9 @@ class _CupTarget:
     # the 11 cm cup reaches up to the ready grippers (12 cm above the desk): the receiver opening its jaw
     # knocked it over in every early episode. Keep it out from under the gripper; wider zone to compensate.
     TARGET_READY_CLEAR = 0.09
+    # the receiver's ready gripper (wrist, open jaw) stood within millimetres of the cup in a third of the
+    # layouts that passed the TCP-distance rule: it could not move off without touching the cup
+    TARGET_READY_GAP = 0.02
     TARGET_X = (0.24, 0.40)
     TARGET_Y = (0.08, 0.30)
 

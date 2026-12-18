@@ -104,6 +104,7 @@ W=$W GPUS=0,1,2,3,4,5,6,7 EXP=v6_run1 FOREACH=1 [PY=$W/openpi/.venv/bin/python] 
 > checkpoint 保存（含 `assets/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`）均正常；单卡显存峰值约 26 GB。
 
 ## 真机部署（策略服务和客户端都在真机电脑上）
+完整步骤、原理和踩过的坑见 **[DEPLOY_REAL_CN.md](DEPLOY_REAL_CN.md)**（给新电脑 / 新机器人配置时按它做）。
 - 环境：`setup_robot_server.sh`（在 `~/project/xle_openpi` 下装 openpi@215abfb + 补丁 + 与训练机相同的 torch ROCm 7.2.1；
   分词器 `cache/big_vision/paligemma_tokenizer.model` 需从已有的机器拷贝）。
 - 服务：`serve_real.sh`（默认加载 HF 缓存里的 `wangxun1010/pi05_xlerobot_kitchen_v6`），客户端：`deploy_real.py`（`lerobot` 环境）。

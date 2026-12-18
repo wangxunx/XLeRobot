@@ -18,8 +18,8 @@ the state sent with each request, absolute grippers, resize-with-pad); this clie
   python openpi/scripts/serve_policy.py --port 8000 policy:checkpoint --policy.config pi05_xlerobot_kitchen_v6 \
       --policy.dir <checkpoint dir with model.safetensors + assets/>          # xle_openpi venv
   conda activate lerobot
-  python deploy_real.py --task "put the bread on the plate" --dry-run          # cameras + inference, no motion
-  python deploy_real.py --task "put the bread on the plate"                    # start pose, Enter, run
+  python deploy_real.py --robot xle1 --task "put the bread on the plate" --dry-run   # cameras + inference, no motion
+  python deploy_real.py --robot xle1 --task "put the bread on the plate"             # start pose, Enter, run
 
 Keys while running: Ctrl-C stops and holds the arms (then asks before releasing the torque).
 """
@@ -54,11 +54,22 @@ V6_START = {"left": [8.04, -92.97, 91.33, 54.74, -47.42, 2.14], "right": [-20.22
             "head": [-0.83, 9.28]}
 DATASET_FPS = 30
 
-DEFAULT_PORTS = {"left": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C93208417-if00",   # left arm + head (IDs 1-8)
-                 "right": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C93152111-if00"}  # right arm + wheels
-DEFAULT_CAMS = {"head": "/dev/v4l/by-path/pci-0000:c5:00.0-usb-0:2.2.3:1.0-video-index0",
-                "left_wrist": "/dev/v4l/by-path/pci-0000:c5:00.0-usb-0:2.4:1.0-video-index0",
-                "right_wrist": "/dev/v4l/by-path/pci-0000:c5:00.0-usb-0:2.2.4:1.0-video-index0"}
+# Robots (--robot, required). limits: raw joint ranges used for clipping ("calib_file" = this PC's LeRobot
+# calibration file, which since 2026-12-17 holds xle2's calibration; never let LeRobot "restore" it on xle1).
+_V4L = "/dev/v4l/by-path/pci-0000:c5:00.0-usb-0:{}:1.0-video-index0"
+_TTY = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_{}-if00"
+ROBOTS = {
+    # the robot the v6 sim data / option-A joint map / plan-B calibration were made on (2026-12-15..17)
+    "xle1": dict(ports={"left": _TTY.format("5C94086562"), "right": _TTY.format("5C94082059")},
+                 cams={"head": _V4L.format("2.2.3"), "left_wrist": _V4L.format("2.4"), "right_wrist": _V4L.format("2.2.2")},
+                 closed_raw={"left": 2076, "right": 1769}, limits="ref"),
+    # second robot (LeRobot calibration 2026-12-17 21:29), deploy tests 2026-12-18
+    "xle2": dict(ports={"left": _TTY.format("5C93208417"), "right": _TTY.format("5C93152111")},
+                 cams={"head": _V4L.format("2.2.3"), "left_wrist": _V4L.format("2.4"), "right_wrist": _V4L.format("2.2.4")},
+                 closed_raw={"left": 2048, "right": 2054}, limits="calib_file"),
+}
+DEFAULT_PORTS = ROBOTS["xle2"]["ports"]  # backwards compatibility (park.py --robot overrides)
+DEFAULT_CAMS = ROBOTS["xle2"]["cams"]
 IMAGE_SIZE = {"head": (480, 360), "left_wrist": (320, 240), "right_wrist": (320, 240)}  # v6 resolutions (w, h)
 CALIB = Path.home() / ".cache/huggingface/lerobot/calibration/robots/xlerobot_2wheels/my_xlerobot_2wheels_lab.json"
 
@@ -122,13 +133,16 @@ class Camera(threading.Thread):
 class Robot:
     """Raw-tick access to both buses (left: left arm + head, right: right arm)."""
 
-    def __init__(self, ports):
+    def __init__(self, ports, limits="calib_file"):
         from lerobot.motors import Motor, MotorNormMode
         from lerobot.motors.feetech import FeetechMotorsBus
-        cal = json.loads(CALIB.read_text())
+        cal = json.loads(CALIB.read_text())  # motor IDs (same on both robots)
         names = {"left": [f"left_arm_{j}" for j in ARM + ["gripper"]] + ["head_motor_1", "head_motor_2"],
                  "right": [f"right_arm_{j}" for j in ARM + ["gripper"]]}
-        self.limits = {m: (cal[m]["range_min"], cal[m]["range_max"]) for side in SIDES for m in names[side]}
+        if limits == "ref":
+            self.limits = {m: tuple(REF_RANGES[m]) for side in SIDES for m in names[side]}
+        else:
+            self.limits = {m: (cal[m]["range_min"], cal[m]["range_max"]) for side in SIDES for m in names[side]}
         self.buses = {s: FeetechMotorsBus(ports[s], {m: Motor(cal[m]["id"], "sts3215", MotorNormMode.RANGE_M100_100)
                                                      for m in names[s]}) for s in SIDES}
         for b in self.buses.values():
@@ -179,6 +193,7 @@ def ramp(robot, target, seconds, fps=30):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--robot", required=True, choices=sorted(ROBOTS), help="xle1 = the calibrated robot, xle2 = the second one")
     ap.add_argument("--task", required=True, help="prompt, best one of the v6 task strings")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
@@ -189,13 +204,22 @@ def main():
     ap.add_argument("--max-step-grip", type=float, default=4.0, help="per-step gripper change limit (0..100 units)")
     ap.add_argument("--start-seconds", type=float, default=6.0)
     ap.add_argument("--no-head", action="store_true", help="leave the head where it is")
-    ap.add_argument("--closed-raw", default="2048,2054", help="this robot's fully closed gripper raw readings L,R")
-    ap.add_argument("--left-port", default=DEFAULT_PORTS["left"])
-    ap.add_argument("--right-port", default=DEFAULT_PORTS["right"])
-    ap.add_argument("--cam-head", default=DEFAULT_CAMS["head"])
-    ap.add_argument("--cam-left", default=DEFAULT_CAMS["left_wrist"])
-    ap.add_argument("--cam-right", default=DEFAULT_CAMS["right_wrist"])
+    ap.add_argument("--closed-raw", default=None, help="override: fully closed gripper raw readings L,R")
+    ap.add_argument("--left-port", default=None)
+    ap.add_argument("--right-port", default=None)
+    ap.add_argument("--cam-head", default=None)
+    ap.add_argument("--cam-left", default=None)
+    ap.add_argument("--cam-right", default=None)
     a = ap.parse_args()
+    prof = ROBOTS[a.robot]
+    a.left_port = a.left_port or prof["ports"]["left"]
+    a.right_port = a.right_port or prof["ports"]["right"]
+    a.cam_head = a.cam_head or prof["cams"]["head"]
+    a.cam_left = a.cam_left or prof["cams"]["left_wrist"]
+    a.cam_right = a.cam_right or prof["cams"]["right_wrist"]
+    a.closed_raw = a.closed_raw or f"{prof['closed_raw']['left']},{prof['closed_raw']['right']}"
+    print(f"robot {a.robot}: ports {a.left_port.split('Serial_')[-1][:10]}/{a.right_port.split('Serial_')[-1][:10]}, "
+          f"closed grippers {a.closed_raw}, limits from {prof['limits']}")
 
     sys.path.insert(0, str(Path.home() / "project/xle_openpi/openpi/packages/openpi-client/src"))
     from openpi_client import websocket_client_policy
@@ -221,7 +245,7 @@ def main():
             out[k] = cv2.cvtColor(cv2.resize(f, IMAGE_SIZE[k], interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
         return out
 
-    robot = Robot({"left": a.left_port, "right": a.right_port})
+    robot = Robot({"left": a.left_port, "right": a.right_port}, prof["limits"])
     raw = robot.read()
 
     def state_v6(raw):

@@ -54,8 +54,10 @@ V6_START = {"left": [8.04, -92.97, 91.33, 54.74, -47.42, 2.14], "right": [-20.22
             "head": [-0.83, 9.28]}
 DATASET_FPS = 30
 
-# Robots (--robot, required). limits: raw joint ranges used for clipping ("calib_file" = this PC's LeRobot
-# calibration file, which since 2026-12-17 holds xle2's calibration; never let LeRobot "restore" it on xle1).
+# Robots (--robot, required). Add a new robot with probe_robot.py (ports, cameras, closed grippers).
+# limits: raw joint ranges used for clipping: "ref" = REF_RANGES (the reference robot), or the path of that robot's
+# LeRobot calibration json (range_min / range_max). The calibration-file path of the 2026-12-18 robot PC held xle2's
+# calibration from 2026-12-17: never let LeRobot "restore" it on xle1.
 _V4L = "/dev/v4l/by-path/pci-0000:c5:00.0-usb-0:{}:1.0-video-index0"
 _TTY = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_{}-if00"
 ROBOTS = {
@@ -66,12 +68,16 @@ ROBOTS = {
     # second robot (LeRobot calibration 2026-12-17 21:29), deploy tests 2026-12-18
     "xle2": dict(ports={"left": _TTY.format("5C93208417"), "right": _TTY.format("5C93152111")},
                  cams={"head": _V4L.format("2.2.3"), "left_wrist": _V4L.format("2.4"), "right_wrist": _V4L.format("2.2.4")},
-                 closed_raw={"left": 2048, "right": 2054}, limits="calib_file"),
+                 closed_raw={"left": 2048, "right": 2054},
+                 limits=str(Path.home() / ".cache/huggingface/lerobot/calibration/robots/xlerobot_2wheels/my_xlerobot_2wheels_lab.json")),
 }
 DEFAULT_PORTS = ROBOTS["xle2"]["ports"]  # backwards compatibility (park.py --robot overrides)
 DEFAULT_CAMS = ROBOTS["xle2"]["cams"]
 IMAGE_SIZE = {"head": (480, 360), "left_wrist": (320, 240), "right_wrist": (320, 240)}  # v6 resolutions (w, h)
-CALIB = Path.home() / ".cache/huggingface/lerobot/calibration/robots/xlerobot_2wheels/my_xlerobot_2wheels_lab.json"
+# STS3215 IDs of the XLeRobot 0.4.0 buses (left bus: left arm + head, right bus: right arm + wheels 9/10)
+MOTOR_IDS = {**{f"{s}_arm_{j}": i + 1 for s in ("left", "right") for i, j in
+                enumerate(["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"])},
+             "head_motor_1": 7, "head_motor_2": 8}
 
 
 def ref_mid(name):
@@ -133,17 +139,17 @@ class Camera(threading.Thread):
 class Robot:
     """Raw-tick access to both buses (left: left arm + head, right: right arm)."""
 
-    def __init__(self, ports, limits="calib_file"):
+    def __init__(self, ports, limits="ref"):
         from lerobot.motors import Motor, MotorNormMode
         from lerobot.motors.feetech import FeetechMotorsBus
-        cal = json.loads(CALIB.read_text())  # motor IDs (same on both robots)
         names = {"left": [f"left_arm_{j}" for j in ARM + ["gripper"]] + ["head_motor_1", "head_motor_2"],
                  "right": [f"right_arm_{j}" for j in ARM + ["gripper"]]}
         if limits == "ref":
             self.limits = {m: tuple(REF_RANGES[m]) for side in SIDES for m in names[side]}
         else:
+            cal = json.loads(Path(limits).read_text())
             self.limits = {m: (cal[m]["range_min"], cal[m]["range_max"]) for side in SIDES for m in names[side]}
-        self.buses = {s: FeetechMotorsBus(ports[s], {m: Motor(cal[m]["id"], "sts3215", MotorNormMode.RANGE_M100_100)
+        self.buses = {s: FeetechMotorsBus(ports[s], {m: Motor(MOTOR_IDS[m], "sts3215", MotorNormMode.RANGE_M100_100)
                                                      for m in names[s]}) for s in SIDES}
         for b in self.buses.values():
             b.connect()

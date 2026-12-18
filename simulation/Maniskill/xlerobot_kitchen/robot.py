@@ -95,6 +95,7 @@ ARM_MOUNT = {
 # apart, while the real fingers close flat on each other. With finray=True the finger collisions are the
 # convex hulls of the fin-ray finger meshes (assets/gripper_v040/*_finger_v040_hull.stl; the jaw bodies
 # keep the stock part1 hulls) and the jaw may close until the hulls touch (-0.255 rad -> limit -0.26).
+# It also gets the real gripper's colours (black jaws, white ribs, black finger skins).
 FINRAY_JAW_LOWER = -0.26
 
 
@@ -110,6 +111,17 @@ def _finray_collisions(src: str) -> str:
     assert n == 2, n
     src, n = re.subn(mesh_block("meshes/Moving_Jaw_part3.ply"), "", src)
     assert n == 2, n
+    # looks as on the real 0.4.0 gripper: black printed jaws, white fin-ray ribs, black textured finger skins
+    # (scripts/build_gripper_v040_colors.py); the stock "white" material is a 0.3 grey
+    def vis(name, mesh, rgba):
+        return (f'<visual name="{name}"><origin xyz="0 0 0" rpy="0 0 0"/><geometry><mesh filename="meshes_v040/{mesh}"/>'
+                f'</geometry><material name="{name}_mat"><color rgba="{rgba}"/></material></visual>')
+    for part, side in (("fixed_jaw_chassis", "fixed"), ("moving_jaw_chassis", "moving")):
+        new = "\n    ".join([vis(f"{side}_body", f"{side}_body_v040.stl", "0.03 0.03 0.03 1"),
+                              vis(f"{side}_finger_ribs", f"{side}_finger_white_v040.stl", "0.92 0.92 0.90 1"),
+                              vis(f"{side}_finger_skin", f"{side}_finger_black_v040.stl", "0.04 0.04 0.04 1")])
+        src, n = re.subn(rf'<visual name="{part}">.*?</visual>', lambda m: new, src, flags=re.S)
+        assert n == 2, (part, n)
     for jaw in ("Jaw", "Jaw_2"):
         src, n = re.subn(rf'(<joint name="{jaw}" type="revolute">.*?<limit\s+lower=")([^"]*)(")',
                          lambda m: m.group(1) + f"{FINRAY_JAW_LOWER:g}" + m.group(3), src, count=1, flags=re.S)

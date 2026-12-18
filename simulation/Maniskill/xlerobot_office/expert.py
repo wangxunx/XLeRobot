@@ -65,6 +65,7 @@ class HandoverConfig:
     stick_recv_h: float = 0.022  # receiver TCP above the stick bottom (= HandoverCupEnv.RECEIVER_GRASP_H)
     stick_pitches: tuple = (90, 85, 80, 75, 70, 65, 60, 55)  # giver grasp of the cap end
     stick_jaw_open: float = 1.0  # receiver: a thin stick needs little opening; the wide swing knocked it over
+    stick_release_clear: float = 0.006  # stick bottom above the cup rim at release (a longer drop bounced it out)
     stick_recv_margin: float = 0.012  # receiver: fixed pad 12 mm from the stick (4 mm: arm tracking error knocked it)
     recv_pitches: tuple = (25, 20, 30, 15, 35, 10, 5, 0)
     release_clear: float = 0.015  # object bottom above the box rim at release
@@ -542,7 +543,7 @@ class ScriptedHandover:
         c3, _, up3 = self.obj_centre_axis()
         bottom = c3 - Hs / 2 * up3
         rel = bottom - T_tool.p  # stick bottom from the TCP
-        z_bottom = self.top + t.height + cfg.release_clear
+        z_bottom = self.top + t.height + cfg.stick_release_clear
         goal = np.array([tc[0], tc[1], z_bottom]) - rel
         q_over, p_over, _ = ikr.solve_grasp(goal + [0, 0, 0.04], qr_now, pitches_deg=(pr, pr - 10, pr + 10, pr + 20), tcp_local=tcp_r)
         q_rel, _, _ = ikr.solve_grasp(goal, q_over if q_over is not None else qr_now, pitches_deg=(p_over or pr,), tcp_local=tcp_r)

@@ -46,7 +46,10 @@ SIZE = {
 # Simulated masses (kg). Real: marker ~12 g, glue stick ~20 g, eraser ~40 g. Very light bodies squeezed
 # by the 2.8 N*m jaw get squirted out by the contact solver (kitchen: 14 g bread rolls), so keep >= 40 g.
 MASS = {"glue_stick": 0.04, "marker": 0.04, "eraser": 0.05, "bread": KITCHEN_MASS["bread"],
-        "pen_cup": 0.15, "storage_box": 0.30}
+        "pen_cup": 0.40, "storage_box": 0.30}
+# Pen cups are bottom-heavy (thick base, pens inside). With 150 g and the centre of mass at mid-height the
+# dropped glue stick (1.3 m/s) tipped the cup > 15 deg in every successful episode.
+PEN_CUP_COM_Z = 0.02
 FRICTION = physx.PhysxMaterial(1.0, 1.0, 0.0)
 CONTAINER_FRICTION = physx.PhysxMaterial(0.8, 0.8, 0.0)
 
@@ -179,7 +182,10 @@ def build_object(scene, name: str, category: str, rng: np.random.RandomState, id
         sx, _, sz = SIZE["pen_cup"]
         k = rng.randint(len(PEN_CUP_COLOURS))
         add_tube(b, sx / 2, sz, wall=0.003, bottom=0.005, material=_mat(PEN_CUP_COLOURS[k], 0.5))
-        return _finish(b, scene, name, category, f"procedural/pen_cup/{k}", idx)
+        obj = _finish(b, scene, name, category, f"procedural/pen_cup/{k}", idx)
+        body = obj.actor._objs[0].find_component_by_type(physx.PhysxRigidDynamicComponent)
+        body.set_cmass_local_pose(sapien.Pose([0.0, 0.0, PEN_CUP_COM_Z]))
+        return obj
     if category == "bread":
         return build_bread(scene, name, rng, idx)
     raise ValueError(category)

@@ -52,6 +52,7 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
     TARGET_X = (0.27, 0.36)
     TARGET_Y = (0.13, 0.24)
     PICK_YAW_RANGE = np.pi  # flat objects: any yaw (upright glue stick: irrelevant)
+    TARGET_READY_CLEAR = 0.0  # min horizontal distance of the container from the receiver's ready TCP
 
     def __init__(self, *args, giver="random", pick_groups=None, **kwargs):
         self.giver_mode = giver
@@ -152,6 +153,8 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
             twxy = self.to_world(txy_r)
             if not self._footprint_on_desk(target, twxy, tyaw):
                 continue
+            if self.TARGET_READY_CLEAR and np.linalg.norm(twxy - self.ik[self.receiver].tcp(q0)[:2]) < self.TARGET_READY_CLEAR:
+                continue  # tall container right under the receiver's ready gripper: opening the jaw knocks it over
             if not self.release_ok(self.release_tcp(twxy), tyaw, q0):
                 continue
             # object on the giver side, clear of the container
@@ -273,6 +276,11 @@ class HandoverBoxEnv(XLeOfficeHandoverEnv):
 class HandoverCupEnv(XLeOfficeHandoverEnv):
     PICK_GROUPS = ("glue_stick",)
     TARGET = "pen_cup"
+    # the 11 cm cup reaches up to the ready grippers (12 cm above the desk): the receiver opening its jaw
+    # knocked it over in every early episode. Keep it out from under the gripper; wider zone to compensate.
+    TARGET_READY_CLEAR = 0.09
+    TARGET_X = (0.24, 0.40)
+    TARGET_Y = (0.08, 0.30)
     PICK_YAW_RANGE = 2 * np.pi
 
     def pick_grasp_tcp(self, obj, wxy, yaw):
@@ -280,7 +288,7 @@ class HandoverCupEnv(XLeOfficeHandoverEnv):
 
     # the receiver takes the stick near its bottom with a side grasp (see expert) and lets it drop into the cup
     RECEIVER_GRASP_H = 0.022  # TCP above the stick bottom
-    RELEASE_CLEARANCE = 0.008  # stick bottom above the rim at release
+    RELEASE_CLEARANCE = 0.006  # stick bottom above the rim at release (= expert stick_release_clear)
     RECEIVER_PITCHES = (25, 20, 30, 15, 35, 10, 5, 0)
 
     GIVER_PITCHES = (90, 85, 80, 75, 70, 65, 60, 55)  # = expert HandoverConfig.stick_pitches

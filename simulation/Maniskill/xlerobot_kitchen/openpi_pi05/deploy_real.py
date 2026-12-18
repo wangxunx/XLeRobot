@@ -68,7 +68,7 @@ ROBOTS = {
     # second robot (LeRobot calibration 2026-12-17 21:29), deploy tests 2026-12-18
     "xle2": dict(ports={"left": _TTY.format("5C93208417"), "right": _TTY.format("5C93152111")},
                  cams={"head": _V4L.format("2.2.3"), "left_wrist": _V4L.format("2.4"), "right_wrist": _V4L.format("2.2.4")},
-                 closed_raw={"left": 2048, "right": 2054},
+                 closed_raw={"left": 2050, "right": 2075},  # fingertips just touching (probe 2026-12-18 14:00)
                  limits=str(Path.home() / ".cache/huggingface/lerobot/calibration/robots/xlerobot_2wheels/my_xlerobot_2wheels_lab.json")),
 }
 DEFAULT_PORTS = ROBOTS["xle2"]["ports"]  # backwards compatibility (park.py --robot overrides)

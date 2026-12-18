@@ -120,7 +120,9 @@ python probe_robot.py --identify-cams --grippers
 ```
 - **串口**：逐个扫描 `/dev/serial/by-id/*` 上的电机编号。左总线有 7、8（头部），右总线有 9、10（轮子）。
 - **相机**：列出 `/dev/v4l/by-path/*-usb-*-video-index0`，每个存一张 `probe_out/cam_*.jpg`。`--identify-cams` 会让你依次遮住左腕、右腕相机，画面变暗最多的就是它，剩下的是头部。
-- **夹爪**：`--grippers` 会提示把两个夹爪完全捏合（力矩是关的，用手捏即可），读出闭合时的原始读数。
+- **夹爪**：`--grippers` 会提示把两个夹爪合到**指尖刚好碰上、不要用力捏**（力矩是关的，用手合即可），读出此时的原始读数，作为 `closed_raw`。
+  这对应仿真里的"闭合"（夹爪角度为 0）。鳍条手指是软的，用力捏会被压缩 30–45 个读数（约 3–4°）；
+  力矩关闭时，夹爪自然停的位置也可能差 20 左右，所以要以"指尖刚好碰上"为准，可以对照腕部相机画面确认。
 - 最后打印一段 `ROBOTS` 配置，核对后粘进 `deploy_real.py`。
 
 ### 5.2 写入 `deploy_real.py` 的 `ROBOTS`
@@ -132,7 +134,7 @@ python probe_robot.py --identify-cams --grippers
              limits="ref"),   # 或这台机器人 LeRobot 校准 json 的路径（用其中的 range_min/max 截断目标）
 ```
 - 相机一定用 `/dev/v4l/by-path/...`，不要用 `/dev/videoN`（重启或换插口后编号会变）。路径里含 PCI 地址，**换电脑后必须重新探测**。
-- 已有的两项：`xle1`（做过仿真标定的那台，`limits="ref"`，闭合 2076/1769）和 `xle2`（第二台，闭合 2048/2054）。它们的串口和相机路径只对 2026-12 那台真机电脑有效。
+- 已有的两项：`xle1`（做过仿真标定的那台，`limits="ref"`，闭合 2076/1769）和 `xle2`（第二台，闭合 2050/2075）。它们的串口和相机路径只对 2026-12 那台真机电脑有效。
 
 ---
 
@@ -188,7 +190,7 @@ python park.py --robot xle3 --release      # 只松开力矩（先扶住手臂�
 ## 7. 验收清单
 - [ ] `serve.log` 有 `Loaded norm stats` 和 `server listening`
 - [ ] `probe_robot.py` 找到左右两条总线（左有 7/8，右有 9/10）、三个相机，左右腕已用遮挡法确认
-- [ ] `ROBOTS` 里加了这台机器人，`closed_raw` 是夹爪捏合时测的
+- [ ] `ROBOTS` 里加了这台机器人，`closed_raw` 是指尖刚好碰上时测的（不要用力捏）
 - [ ] `--dry-run`：推理 < 1 s，第一步增量 ±1° 内，`sent_*.png` 正常
 - [ ] 起始姿态的 `start_*.png` 和仿真参考图大体一致
 - [ ] 场景按 6.1 布置，prompt 用训练集原句

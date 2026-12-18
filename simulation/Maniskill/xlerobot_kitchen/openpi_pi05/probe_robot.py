@@ -4,7 +4,7 @@
   conda activate lerobot
   python probe_robot.py                  # buses + cameras + raw positions, frames saved to ./probe_out/
   python probe_robot.py --identify-cams  # also: cover the left / right wrist camera when asked
-  python probe_robot.py --grippers       # print the gripper raw readings (close both grippers by hand first)
+  python probe_robot.py --grippers       # gripper readings with the fingertips just touching (= sim "closed")
 
 Prints a ROBOTS entry for deploy_real.py.
 """
@@ -119,19 +119,23 @@ def main():
             roles["head"] = rest[0]
             print(f"  head: {rest[0]}")
 
+    closed = {}
     if a.grippers and ports:
-        input("Close both grippers fully (by hand is fine, torque is off), then press Enter ")
+        input("Close both grippers by hand until the fingertips JUST touch - do not squeeze (the fin-ray fingers "
+              "compress by 30-45 ticks), then press Enter ")
         for side, (dev, _) in ports.items():
-            print(f"  {side} gripper raw: {scan_bus(dev).get(6)}")
+            closed[side] = scan_bus(dev).get(6)
+            print(f"  {side} gripper raw (fingertips touching): {closed[side]}")
 
     print("\n== suggested deploy_real.py ROBOTS entry (check the camera roles on the frames!)")
-    cl = ports.get("left", (None, {}))[1].get(6)
-    cr = ports.get("right", (None, {}))[1].get(6)
+    cl = closed.get("left", ports.get("left", (None, {}))[1].get(6))
+    cr = closed.get("right", ports.get("right", (None, {}))[1].get(6))
     entry = dict(ports={s: v[0] for s, v in ports.items()},
                  cams={k: roles.get(k, "<fill in>") for k in ("head", "left_wrist", "right_wrist")},
                  closed_raw={"left": cl, "right": cr}, limits="ref")
     print('    "xleN": ' + json.dumps(entry, indent=8).replace("\n", "\n    ") + ",")
-    print("closed_raw above = the gripper readings right now: only valid if both grippers were fully closed.")
+    print("closed_raw above = " + ("the --grippers readings (fingertips just touching)." if closed else
+          "the readings at the start: only valid if the fingertips were just touching - better run with --grippers."))
 
 
 if __name__ == "__main__":

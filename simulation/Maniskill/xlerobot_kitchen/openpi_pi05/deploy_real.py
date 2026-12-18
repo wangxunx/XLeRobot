@@ -61,10 +61,17 @@ DATASET_FPS = 30
 _V4L = "/dev/v4l/by-path/pci-0000:c5:00.0-usb-0:{}:1.0-video-index0"
 _TTY = "/dev/serial/by-id/usb-1a86_USB_Single_Serial_{}-if00"
 ROBOTS = {
-    # the robot the v6 sim data / option-A joint map / plan-B calibration were made on (2026-12-15..17)
+    # the robot the v6 sim data / option-A joint map / plan-B calibration were made on (2026-12-15..16).
+    # OBSOLETE since its LeRobot re-calibration on 2026-12-17 14:40 (use xle1b); kept for the record.
     "xle1": dict(ports={"left": _TTY.format("5C94086562"), "right": _TTY.format("5C94082059")},
                  cams={"head": _V4L.format("2.2.3"), "left_wrist": _V4L.format("2.4"), "right_wrist": _V4L.format("2.2.2")},
                  closed_raw={"left": 2076, "right": 1769}, limits="ref"),
+    # xle1 after it was RE-CALIBRATED with LeRobot on 2026-12-17 14:40 (new homing offsets: the raw frame of the
+    # v6 / plan-A / plan-B calibration is gone, same raw-equivalence assumption as xle2). HP ZBook PC (~/xunwang2).
+    "xle1b": dict(ports={"left": _TTY.format("5C94086562"), "right": _TTY.format("5C94082059")},
+                  cams={"head": _V4L.format("2.2.3"), "left_wrist": _V4L.format("2.4"), "right_wrist": _V4L.format("2.2.2")},
+                  closed_raw={"left": 2032, "right": 2041},  # fingertips touching (probe 2026-12-18 14:50)
+                  limits=str(Path.home() / ".cache/xlerobot/.cache/huggingface/lerobot/calibration/robots/xlerobot_2wheels/my_xlerobot_2wheels_lab.json")),
     # second robot (LeRobot calibration 2026-12-17 21:29), deploy tests 2026-12-18
     "xle2": dict(ports={"left": _TTY.format("5C93208417"), "right": _TTY.format("5C93152111")},
                  cams={"head": _V4L.format("2.2.3"), "left_wrist": _V4L.format("2.4"), "right_wrist": _V4L.format("2.2.4")},

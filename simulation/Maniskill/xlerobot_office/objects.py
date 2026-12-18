@@ -4,7 +4,7 @@ Real objects (measured 2026-12-17): glue stick  cylinder D 2.3 x 9.5 cm (stands 
                                      whiteboard marker  D 1.5 x 14.5 cm (lies flat)
                                      whiteboard eraser  11 x 5 x 3.5 cm
                                      pen cup  cylinder D 8 x 11 cm
-                                     storage box  (not measured yet: ~20 x 15 x 8 cm)
+                                     storage box  20 x 15 x 5 cm (IKEA box the user will buy, 2026-12-18)
                                      toy bread  (RoboCasa bread models, kitchen size limits)
 
 Appearance comes from RoboTwin 2.0 object models (MIT, copied to XLE_OFFICE_ROBOTWIN) scaled to the
@@ -41,7 +41,7 @@ SIZE = {
     "marker": (0.145, 0.015, 0.015),
     "eraser": (0.110, 0.050, 0.035),
     "pen_cup": (0.080, 0.080, 0.110),
-    "storage_box": (0.200, 0.150, 0.080),
+    "storage_box": (0.200, 0.150, 0.050),
 }
 # Simulated masses (kg). Real: marker ~12 g, glue stick ~20 g, eraser ~40 g. Very light bodies squeezed
 # by the 2.8 N*m jaw get squirted out by the contact solver (kitchen: 14 g bread rolls), so keep >= 40 g.
@@ -67,9 +67,14 @@ PEN_CUP_COLOURS = [(0.12, 0.12, 0.13), (0.92, 0.92, 0.90), (0.20, 0.33, 0.55), (
 GLUE_CAP_COLOURS = [(0.10, 0.35, 0.80), (0.85, 0.15, 0.15), (0.95, 0.75, 0.10), (0.20, 0.60, 0.30), (0.55, 0.25, 0.65)]
 
 
+# variants whose mesh does not fit the category after scaling (062_plasticbox/1 renders as a closed red block)
+BAD_VARIANTS = {"storage_box": {1}}
+
+
 def robotwin_variants(category: str) -> list[int]:
     folder = ROBOTWIN / ROBOTWIN_MODELS[category][0] / "visual"
-    return sorted(int(Path(f).stem[4:]) for f in glob.glob(str(folder / "base*.glb")))
+    vs = sorted(int(Path(f).stem[4:]) for f in glob.glob(str(folder / "base*.glb")))
+    return [v for v in vs if v not in BAD_VARIANTS.get(category, set())]
 
 
 @lru_cache(maxsize=None)

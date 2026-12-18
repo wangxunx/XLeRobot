@@ -3,7 +3,7 @@ venv, see server.py).
 
 Background = office_full.spz, transformed with assets/office_frame.json (world = s R p + t), minus the
 office chair: office_clearance.spz is office_full with the chair *and the floor* below it made
-transparent; only the gaussians it removed above the floor are dropped here, so the carpet stays.
+transparent; of the gaussians it removed only the carpet is kept here (see FLOOR_KEEP).
 """
 
 from __future__ import annotations
@@ -20,7 +20,12 @@ except ImportError:  # run as a script by server.py (no package: the gs venv has
     from spz import load_spz
 
 HERE = Path(__file__).resolve().parents[1]
-FLOOR_KEEP = 0.04  # m above the reconstructed floor: removed-in-clearance gaussians below this are kept
+# office_clearance.spz removed the chair AND the floor under it. Of those gaussians we keep the carpet: low
+# (reconstructed floor is uneven by several cm, a flat 4 cm cut tore holes into it) and flat-horizontal
+# (thinnest axis within FLOOR_NORMAL_DEG of vertical); chair wheels / legs / seat are neither.
+FLOOR_KEEP = 0.12  # m above the reconstructed floor (world floor_z_world)
+FLOOR_NORMAL_DEG = 30.0
+FLOOR_FLATNESS = 0.35  # thinnest / middle scale
 
 
 def quat_mul(a, b):  # wxyz, broadcast
@@ -47,7 +52,17 @@ class OfficeGS:
         if clearance_spz:
             removed = load_spz(clearance_spz)["opacities"] == 0
             floor_z = frame["diagnostics"].get("floor_z_world", 0.0)
-            drop = removed & (means_w[:, 2] > floor_z + FLOOR_KEEP)
+            from scipy.spatial.transform import Rotation
+
+            sc = g["scales"]
+            order = np.argsort(sc, axis=1)
+            idx = np.arange(len(sc))
+            flat = sc[idx, order[:, 0]] < FLOOR_FLATNESS * sc[idx, order[:, 1]]
+            Rg = Rotation.from_quat(g["quats"][:, [1, 2, 3, 0]]).as_matrix()  # SPZ frame, wxyz -> xyzw
+            normal_z = (Rg[idx, :, order[:, 0]] @ R.T)[:, 2]  # thinnest axis in the world frame, z component
+            horizontal = np.abs(normal_z) > np.cos(np.radians(FLOOR_NORMAL_DEG))
+            carpet = (means_w[:, 2] < floor_z + FLOOR_KEEP) & flat & horizontal
+            drop = removed & ~carpet
             opac[drop] = 0.0
             self.n_dropped = int(drop.sum())
         keep = opac > 0.0

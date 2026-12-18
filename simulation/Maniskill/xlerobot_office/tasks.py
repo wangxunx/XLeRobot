@@ -3,8 +3,10 @@
 One arm (the giver) picks the object on its side of the desk and hands it to the other arm (the
 receiver), which puts it into the container on its own side:
 
-  XLeOffice-HandoverBox-v1   whiteboard marker / eraser               -> storage box
-  XLeOffice-HandoverCup-v1   glue stick (upright)                     -> pen cup
+  XLeOffice-HandoverBox-v1        whiteboard marker / eraser (flat handover)  -> storage box
+  XLeOffice-HandoverCup-v1        glue stick (upright handover)               -> pen cup
+  XLeOffice-HandoverStickBox-v1   glue stick (upright handover)               -> storage box
+  XLeOffice-HandoverMarkerCup-v1  whiteboard marker, swung upright by the giver -> pen cup
 
 The giver side is drawn per episode (``giver`` option / ctor argument: left, right or random). The
 episode counts as a success only if the object ended in the container *and* the handover happened:
@@ -159,8 +161,8 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
                 continue
             # object on the giver side, clear of the container
             pxy_r = np.array([rng.uniform(*self.PICK_X), s * rng.uniform(*self.PICK_Y)])
-            pyaw = self.to_world_yaw(rng.uniform(-self.PICK_YAW_RANGE / 2, self.PICK_YAW_RANGE / 2))
             pwxy = self.to_world(pxy_r)
+            pyaw = self._sample_pick_yaw(pwxy, rng, q0)
             if np.linalg.norm(pwxy - twxy) < pick.radius + target.radius + 0.03:
                 continue
             if not self._footprint_on_desk(pick, pwxy, pyaw):
@@ -172,6 +174,9 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
             return True
         self._park_all()
         return False
+
+    def _sample_pick_yaw(self, wxy, rng, q0) -> float:
+        return self.to_world_yaw(rng.uniform(-self.PICK_YAW_RANGE / 2, self.PICK_YAW_RANGE / 2))
 
     def giver_grasp_ok(self, obj, wxy, yaw, q0) -> bool:
         """Top-down grasp (either of the two yaws across the object) reachable for the giver."""
@@ -256,9 +261,8 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
         return R.T @ (np.asarray(world_p) - t)
 
 
-@register_env("XLeOffice-HandoverBox-v1", max_episode_steps=MAX_STEPS, asset_download_ids=["xlerobot"])
-class HandoverBoxEnv(XLeOfficeHandoverEnv):
-    PICK_GROUPS = ("marker", "eraser")  # bread dropped: two 4.8 cm grippers on a 10-14 cm round loaf, 0/16 (2026-12-18)
+# ---------------------------------------------------------------------- composable task parts
+class _BoxTarget:
     TARGET = "storage_box"
 
     def _in_target(self) -> bool:
@@ -272,39 +276,13 @@ class HandoverBoxEnv(XLeOfficeHandoverEnv):
         return bool(inside and t.lo[2] < loc[2] < t.hi[2])
 
 
-@register_env("XLeOffice-HandoverCup-v1", max_episode_steps=MAX_STEPS, asset_download_ids=["xlerobot"])
-class HandoverCupEnv(XLeOfficeHandoverEnv):
-    PICK_GROUPS = ("glue_stick",)
+class _CupTarget:
     TARGET = "pen_cup"
     # the 11 cm cup reaches up to the ready grippers (12 cm above the desk): the receiver opening its jaw
     # knocked it over in every early episode. Keep it out from under the gripper; wider zone to compensate.
     TARGET_READY_CLEAR = 0.09
     TARGET_X = (0.24, 0.40)
     TARGET_Y = (0.08, 0.30)
-    PICK_YAW_RANGE = 2 * np.pi
-
-    def pick_grasp_tcp(self, obj, wxy, yaw):
-        return np.array([wxy[0], wxy[1], self.desk_top_z + obj.height - 0.005])
-
-    # the receiver takes the stick near its bottom with a side grasp (see expert) and lets it drop into the cup
-    RECEIVER_GRASP_H = 0.022  # TCP above the stick bottom
-    RELEASE_CLEARANCE = 0.006  # stick bottom above the rim at release (= expert stick_release_clear)
-    RECEIVER_PITCHES = (25, 20, 30, 15, 35, 10, 5, 0)
-
-    GIVER_PITCHES = (90, 85, 80, 75, 70, 65, 60, 55)  # = expert HandoverConfig.stick_pitches
-
-    def giver_grasp_ok(self, obj, wxy, yaw, q0) -> bool:
-        """In-plane grasp of the cap end with a 6 cm pre-grasp, as the expert plans it."""
-        g = self.pick_grasp_tcp(obj, wxy, yaw)
-        return self.ik[self.giver].plan_grasp(g, q0, back=0.06, pitches_deg=self.GIVER_PITCHES, tcp_local=tcp_for_width(obj.width)) is not None
-
-    def release_tcp(self, target_wxy):
-        t = self.task_objs["target"]
-        return np.array([target_wxy[0], target_wxy[1], self.desk_top_z + t.height + self.RELEASE_CLEARANCE + self.RECEIVER_GRASP_H])
-
-    def release_ok(self, tcp, target_yaw, q0) -> bool:
-        p = self.task_objs["pick"]
-        return self.ik[self.receiver].solve_grasp(tcp, q0, pitches_deg=self.RECEIVER_PITCHES, tcp_local=tcp_for_width(p.width))[0] is not None
 
     def _in_target(self) -> bool:
         t = self.task_objs["target"]
@@ -315,3 +293,77 @@ class HandoverCupEnv(XLeOfficeHandoverEnv):
         loc = self._obj_local("target", centre)
         r_in = (t.hi[0] - t.lo[0]) / 2 - 0.004
         return bool(np.hypot(loc[0], loc[1]) < r_in and t.lo[2] < loc[2] < t.hi[2])
+
+
+class _UprightReceive:
+    """The receiver takes the upright object near its bottom with a side grasp (expert._receive_upright) and
+    lets it drop into the container from just above the rim."""
+    RECEIVER_GRASP_H = 0.022  # TCP above the object bottom
+    RELEASE_CLEARANCE = 0.006  # object bottom above the rim at release (= expert stick_release_clear)
+    RECEIVER_PITCHES = (25, 20, 30, 15, 35, 10, 5, 0)
+
+    def release_tcp(self, target_wxy):
+        t = self.task_objs["target"]
+        return np.array([target_wxy[0], target_wxy[1], self.desk_top_z + t.height + self.RELEASE_CLEARANCE + self.RECEIVER_GRASP_H])
+
+    def release_ok(self, tcp, target_yaw, q0) -> bool:
+        p = self.task_objs["pick"]
+        return self.ik[self.receiver].solve_grasp(tcp, q0, pitches_deg=self.RECEIVER_PITCHES, tcp_local=tcp_for_width(p.width))[0] is not None
+
+
+class _StickPick:
+    """Glue stick standing on its base: the giver takes the cap end with a steep in-plane grasp."""
+    PICK_GROUPS = ("glue_stick",)
+    PICK_YAW_RANGE = 2 * np.pi
+    GIVER_PITCHES = (90, 85, 80, 75, 70, 65, 60, 55)  # = expert HandoverConfig.stick_pitches
+
+    def pick_grasp_tcp(self, obj, wxy, yaw):
+        return np.array([wxy[0], wxy[1], self.desk_top_z + obj.height - 0.005])
+
+    def giver_grasp_ok(self, obj, wxy, yaw, q0) -> bool:
+        """In-plane grasp of the cap end with a 6 cm pre-grasp, as the expert plans it."""
+        g = self.pick_grasp_tcp(obj, wxy, yaw)
+        return self.ik[self.giver].plan_grasp(g, q0, back=0.06, pitches_deg=self.GIVER_PITCHES, tcp_local=tcp_for_width(obj.width)) is not None
+
+
+class _MarkerUprightPick:
+    """Marker lying roughly along the giver's arm plane (+-15 deg): the giver takes its far end top-down and
+    swings it upright (expert._run_marker_upright)."""
+    PICK_GROUPS = ("marker",)
+    PICK_X = (0.24, 0.32)
+    MARKER_YAW_JITTER = np.deg2rad(15)
+    MARKER_TOP_GRASP = 0.02  # = expert HandoverConfig.marker_top_grasp
+
+    def _sample_pick_yaw(self, wxy, rng, q0) -> float:
+        h = np.asarray(wxy) - self.ik[self.giver].shoulder_xy(q0)
+        return float(np.arctan2(h[1], h[0]) + rng.uniform(-self.MARKER_YAW_JITTER, self.MARKER_YAW_JITTER) + rng.choice([0.0, np.pi]))
+
+    def giver_grasp_ok(self, obj, wxy, yaw, q0) -> bool:
+        ik = self.ik[self.giver]
+        u = np.array([np.cos(yaw), np.sin(yaw)])
+        if u @ (np.asarray(wxy) - ik.shoulder_xy(q0)) < 0:
+            u = -u
+        L = obj.hi[0] - obj.lo[0]
+        g = np.r_[np.asarray(wxy) + (L / 2 - self.MARKER_TOP_GRASP) * u, self.desk_top_z + obj.height / 2]
+        return ik.plan_grasp(g, q0, back=0.06, pitches_deg=(90, 85, 80, 75), tcp_local=tcp_for_width(obj.width, 0.004, 0.1)) is not None
+
+
+# ---------------------------------------------------------------------- tasks
+@register_env("XLeOffice-HandoverBox-v1", max_episode_steps=MAX_STEPS, asset_download_ids=["xlerobot"])
+class HandoverBoxEnv(_BoxTarget, XLeOfficeHandoverEnv):
+    PICK_GROUPS = ("marker", "eraser")  # bread dropped: two 4.8 cm grippers on a 10-14 cm round loaf, 0/16 (2026-12-18)
+
+
+@register_env("XLeOffice-HandoverCup-v1", max_episode_steps=MAX_STEPS, asset_download_ids=["xlerobot"])
+class HandoverCupEnv(_StickPick, _UprightReceive, _CupTarget, XLeOfficeHandoverEnv):
+    pass
+
+
+@register_env("XLeOffice-HandoverStickBox-v1", max_episode_steps=MAX_STEPS, asset_download_ids=["xlerobot"])
+class HandoverStickBoxEnv(_StickPick, _UprightReceive, _BoxTarget, XLeOfficeHandoverEnv):
+    pass
+
+
+@register_env("XLeOffice-HandoverMarkerCup-v1", max_episode_steps=MAX_STEPS, asset_download_ids=["xlerobot"])
+class HandoverMarkerCupEnv(_MarkerUprightPick, _UprightReceive, _CupTarget, XLeOfficeHandoverEnv):
+    pass

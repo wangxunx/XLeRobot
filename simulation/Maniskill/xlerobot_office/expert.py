@@ -65,6 +65,10 @@ class HandoverConfig:
     stick_recv_h: float = 0.022  # receiver TCP above the stick bottom (= HandoverCupEnv.RECEIVER_GRASP_H)
     stick_pitches: tuple = (90, 85, 80, 75, 70, 65, 60, 55)  # giver grasp of the cap end
     stick_jaw_open: float = 1.0  # receiver: a thin stick needs little opening; the wide swing knocked it over
+    marker_top_grasp: float = 0.02  # giver TCP from the marker end it holds (that end ends up on top)
+    marker_hang_pitches: tuple = (0, 5, 10, 15, 20)  # giver pitch at the handover: 0 = marker exactly upright
+    marker_swing_speed: float = 0.4
+    marker_max_tilt: float = 25.0  # deg from vertical at the handover
     stick_release_clear: float = 0.006  # stick bottom above the cup rim at release (a longer drop bounced it out)
     stick_recv_margin: float = 0.012  # receiver: fixed pad 12 mm from the stick (4 mm: arm tracking error knocked it)
     recv_pitches: tuple = (25, 20, 30, 15, 35, 10, 5, 0)
@@ -117,6 +121,15 @@ class ScriptedHandover:
         R, t = self.obj_pose()
         e = o.hi - o.lo
         return R @ (0.5 * (o.lo + o.hi)) + t, (R[:, 0] if e[0] >= e[1] else R[:, 1]), R[:, 2]
+
+    def hang_axis(self):
+        """(centre, unit long axis pointing up, length, width) of the pick object, for objects carried upright."""
+        o = self.u.task_objs["pick"]
+        R, t = self.obj_pose()
+        e = o.hi - o.lo
+        i = int(np.argmax(e))
+        ax = R[:, i] * (1.0 if R[2, i] >= 0 else -1.0)
+        return R @ (0.5 * (o.lo + o.hi)) + t, ax, float(e[i]), float(np.min(np.delete(e, i)))
 
     def solve_td(self, arm, pos, yaw, tcp_local, q_init):
         """Top-down IK; tries yaw and yaw + pi (the gripper is symmetric enough for these grasps)."""
@@ -239,8 +252,13 @@ class ScriptedHandover:
         try:
             for _ in range(cfg.observe_steps + rng.randint(0, 6)):
                 self._step(self.q_cmd)
-            stick = self.u.task_objs["pick"].category == "glue_stick"
-            ok = self._run_stick() if stick else self._run_flat()
+            cat, tgt = self.u.task_objs["pick"].category, self.u.task_objs["target"].category
+            if cat == "glue_stick":
+                ok = self._run_stick()
+            elif cat == "marker" and tgt == "pen_cup":
+                ok = self._run_marker_upright()
+            else:
+                ok = self._run_flat()
         except TimeoutError:
             return False, self.steps, "timeout"
         if not ok:
@@ -494,8 +512,17 @@ class ScriptedHandover:
             return False
         self._run_segment({G: carry}, {}, speed=cfg.carry_speed)
 
-        # receiver: in-plane side grasp near the stick bottom (below the giver's finger tips)
-        c2, _, up2 = self.obj_centre_axis()
+        return self._receive_upright(G, tcp_g, pg, q0)
+
+    def _receive_upright(self, G, tcp_g, pg, q0) -> bool:
+        """The giver holds the object upright by its top end (giver pitch ``pg``): the receiver takes it near
+        the bottom with an in-plane side grasp, the giver lets go and leaves, the receiver lets it drop into
+        the container from just above the rim (pen cup or box)."""
+        u, cfg = self.u, self.cfg
+        Rv = u.receiver
+        o = u.task_objs["pick"]
+        o_, c_ = cfg.jaw_open, cfg.jaw_closed
+        c2, up2, Hs, Ws = self.hang_axis()
         bottom = c2 - Hs / 2 * up2
         r = bottom + cfg.stick_recv_h * up2
         tcp_r = tcp_for_width(Ws, cfg.stick_recv_margin, 0.082)  # fixed pad well clear while sliding in
@@ -520,7 +547,7 @@ class ScriptedHandover:
         self._run_segment({Rv: self.ip_cart(Rv, q_pre, qr, tcp_r, step=0.01)}, {}, speed=0.4)
         self._run_segment({Rv: [qr]}, {Rv: c_}, "close")
         if not u.grasped_by(o.actor, Rv):
-            self.reason = "receiver did not get the stick"
+            self.reason = "receiver did not get the object"
             return False
 
         # giver lets go, moves straight up and home
@@ -532,15 +559,15 @@ class ScriptedHandover:
             self._run_segment({G: [q_up]}, {})
         self._run_segment({G: [q0]}, {G: c_})
         if not u.grasped_by(o.actor, Rv):
-            self.reason = "receiver dropped the stick at the handover"
+            self.reason = "receiver dropped the object at the handover"
             return False
 
-        # receiver: stick over the cup, bottom just above the rim, then let go
+        # receiver: object over the container, bottom just above the rim, then let go
         t = u.task_objs["target"]
         tc = t.actor.pose.p[0].cpu().numpy()
         qr_now = self.q_cmd.copy()
         T_tool = ikr.fk(qr_now) * tcp_r
-        c3, _, up3 = self.obj_centre_axis()
+        c3, up3, _, _ = self.hang_axis()
         bottom = c3 - Hs / 2 * up3
         rel = bottom - T_tool.p  # stick bottom from the TCP
         z_bottom = self.top + t.height + cfg.stick_release_clear
@@ -548,7 +575,7 @@ class ScriptedHandover:
         q_over, p_over, _ = ikr.solve_grasp(goal + [0, 0, 0.04], qr_now, pitches_deg=(pr, pr - 10, pr + 10, pr + 20), tcp_local=tcp_r)
         q_rel, _, _ = ikr.solve_grasp(goal, q_over if q_over is not None else qr_now, pitches_deg=(p_over or pr,), tcp_local=tcp_r)
         if q_over is None or q_rel is None:
-            self.reason = "cup release unreachable"
+            self.reason = "container release unreachable"
             return False
         q_lift, _, _ = ikr.solve_grasp(T_tool.p + [0, 0, 0.04], qr_now, pitches_deg=(pr,), tcp_local=tcp_r)
         if q_lift is not None:
@@ -561,3 +588,66 @@ class ScriptedHandover:
             self._run_segment({Rv: [q_back]}, {})
         self._run_segment({Rv: [self.q_home]}, {Rv: c_})
         return True
+
+    # ------------------------------------------------------------------ marker -> pen cup
+    def _run_marker_upright(self) -> bool:
+        """The marker lies roughly along the giver's arm plane (task layout). The giver takes its far end with
+        an in-plane top-down grasp, lifts, and pitches its wrist up while rising: the marker swings down and
+        hangs upright from the gripper (free end first pointed back towards the shoulder). From there the
+        receiver takes it like the glue stick (_receive_upright)."""
+        u, cfg, rng = self.u, self.cfg, self.rng
+        G = u.giver
+        o = u.task_objs["pick"]
+        c, ax, _ = self.obj_centre_axis()
+        L, W, H = self.obj_dims()
+        q0 = self.qpos()
+        ikg = u.ik[G]
+        sh = ikg.shoulder_xy(q0)
+        h = c[:2] - sh
+        h /= np.linalg.norm(h)
+        e = 1.0 if ax[:2] @ h >= 0 else -1.0  # +e*ax points away from the shoulder
+        d = L / 2 - cfg.marker_top_grasp
+        zt = H / 2
+        tcp_g = tcp_for_width(W, 0.004, max(0.082, -self.finger_tip - (zt - cfg.tip_clear)))
+        g = c + e * d * ax
+        g[2] = self.top + zt
+        g += rng.uniform(-cfg.pos_noise, cfg.pos_noise, 3) * [1, 1, 0]
+        grasp = ikg.plan_grasp(g, q0, back=0.06, pitches_deg=(90, 85, 80, 75), tcp_local=tcp_g)
+        if grasp is None:
+            self.reason = "giver grasp unreachable"
+            return False
+        qg, q_hover, pg0 = grasp["q_grasp"], grasp["q_pre"], grasp["pitch"]
+        lift = self.ip_line(G, g, g + [0, 0, cfg.lift_dz], pg0, tcp_g, qg)
+        if lift is None:
+            self.reason = "giver lift unreachable"
+            return False
+        # handover: marker hanging below the TCP (grasp marker_top_grasp below its top), bottom at the chosen height
+        hang = L - cfg.marker_top_grasp
+        q_h = None
+        for _ in range(cfg.handover_tries):
+            hc_r = np.array([rng.uniform(*cfg.stick_handover_x), rng.uniform(*cfg.handover_y)])
+            g_h = np.r_[u.to_world(hc_r), self.top + rng.uniform(*cfg.stick_handover_h) + hang]
+            q_h, pg, _ = ikg.solve_grasp(g_h, lift[-1], pitches_deg=cfg.marker_hang_pitches, tcp_local=tcp_g)
+            if q_h is not None:
+                break
+        if q_h is None:
+            self.reason = "giver handover pose unreachable"
+            return False
+        swing = self.ip_cart(G, lift[-1], q_h, tcp_g, step=0.015)
+        self.diag["giver_pitch"] = pg
+        o_, c_ = cfg.jaw_open, cfg.jaw_closed
+        self._run_segment({G: [q_hover]}, {G: o_})
+        self._run_segment({G: [qg]}, {G: o_})
+        self._run_segment({G: [qg]}, {G: c_}, "close")
+        self._run_segment({G: lift}, {}, speed=cfg.lift_speed)
+        if not u.grasped_by(o.actor, G):
+            self.reason = "giver lost the marker"
+            return False
+        self._run_segment({G: swing}, {}, speed=cfg.marker_swing_speed)
+        _, up, _, _ = self.hang_axis()
+        tilt = float(np.degrees(np.arccos(np.clip(up[2], -1, 1))))
+        self.diag["marker_tilt_deg"] = round(tilt, 1)
+        if not u.grasped_by(o.actor, G) or tilt > cfg.marker_max_tilt:
+            self.reason = "marker not hanging upright"
+            return False
+        return self._receive_upright(G, tcp_g, pg, q0)

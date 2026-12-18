@@ -3,7 +3,7 @@
 # Same pins as the training workstation (setup_env.sh); also copy cache/big_vision/paligemma_tokenizer.model
 # from a machine that has it (the anonymous GCS download is refused).
 set -euxo pipefail
-W=$HOME/project/xle_openpi
+W=${W:-$HOME/project/xle_openpi}
 cd $W
 command -v uv || [ -x $HOME/.local/bin/uv ] || curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH=$HOME/.local/bin:$PATH

@@ -231,7 +231,11 @@ def main():
     print(f"robot {a.robot}: ports {a.left_port.split('Serial_')[-1][:10]}/{a.right_port.split('Serial_')[-1][:10]}, "
           f"closed grippers {a.closed_raw}, limits from {prof['limits']}")
 
-    sys.path.insert(0, str(Path.home() / "project/xle_openpi/openpi/packages/openpi-client/src"))
+    # openpi checkout next to this script (W=<install dir>), else the default install dir
+    for cand in (HERE / "openpi/packages/openpi-client/src", Path.home() / "project/xle_openpi/openpi/packages/openpi-client/src"):
+        if cand.is_dir():
+            sys.path.insert(0, str(cand))
+            break
     from openpi_client import websocket_client_policy
 
     cl, cr = (float(v) for v in a.closed_raw.split(","))

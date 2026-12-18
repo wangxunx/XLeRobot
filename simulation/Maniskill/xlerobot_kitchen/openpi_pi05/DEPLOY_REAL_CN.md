@@ -23,10 +23,12 @@
 |---|---|
 | 真机 | XLeRobot 0.4.0（两条 SO-101 臂、头部 2 个电机、3 个 USB 相机：头部、左腕、右腕），两条 Feetech 总线（USB 串口） |
 | 电脑 | Linux；GPU 显存 ≥ 10 GB 更好（模型 bf16 约 7 GB）。已验证：AMD Radeon 8060S（gfx1151，ROCm 7.2.1）推理约 0.6 s/次 |
-| 仓库文件 | `openpi_pi05/` 下：`setup_env.sh`、`setup_robot_server.sh`、`openpi_215abfb_xlerobot.patch`、`serve_real.sh`、`deploy_real.py`、`park.py`、`probe_robot.py`、本文档 |
-| 模型 | HF `wangxun1010/pi05_xlerobot_kitchen_v6`（含 `model.safetensors`、`assets/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`）；私有仓库需要 `huggingface-cli login` |
+| 仓库文件 | `openpi_pi05/` 下：`setup_env.sh`、`setup_robot_server.sh`、`setup_client_env.sh`、`openpi_215abfb_xlerobot.patch`、`serve_real.sh`、`deploy_real.py`、`park.py`、`probe_robot.py`、本文档 |
+| 安装目录 | 下文的 `$W`，默认 `~/project/xle_openpi`；可放到任意目录（例如 `W=~/xunwang2/xle_openpi`），所有脚本都按 `W` 或脚本所在目录找文件 |
+| 模型 | HF `wangxun1010/pi05_xlerobot_kitchen_v6`（含 `model.safetensors` 7,473,091,464 字节、md5 `b264ff4a0baa70249c3db7e04ae2835d`，以及 `assets/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`）。**私有仓库**：没有登录时 API 返回 401，需要 `huggingface-cli login`，或从已有机器拷贝（见 3.4） |
 | 分词器 | `paligemma_tokenizer.model`（4,264,023 字节，md5 `1420adc9856720a559e8a87284b195e2`）。openpi 默认从 `gs://big_vision/` 下载，**匿名访问会 401 失败**，必须从已有机器拷贝（见 3.3） |
-| `lerobot` conda 环境 | 真机控制用的那个环境（有 `lerobot.motors.feetech`、`opencv`、`msgpack`、`websockets`≥12） |
+| 客户端 Python 环境 | 有 `lerobot.motors.feetech`、`opencv`、`msgpack`、`websockets`≥12 的环境：已有的 `lerobot` conda 环境，或用 `setup_client_env.sh` 新建 `$W/client_venv`（见第 4 节） |
+| 串口权限 | 当前用户要能读写 `/dev/ttyACM*`：加入 `dialout` 组（`sudo usermod -aG dialout $USER`，重新登录生效），或临时 `sudo chmod 666 /dev/ttyACM*`（拔插后失效） |
 
 ---
 
@@ -60,8 +62,8 @@
 
 ### 3.1 AMD GPU（ROCm 7.2.1，已在 gfx1151 验证）
 ```bash
-W=$HOME/project/xle_openpi; mkdir -p $W
-cp <仓库>/simulation/Maniskill/xlerobot_kitchen/openpi_pi05/{setup_env.sh,setup_robot_server.sh,openpi_215abfb_xlerobot.patch,serve_real.sh} $W/
+export W=$HOME/project/xle_openpi; mkdir -p $W     # 或其他目录
+cp <仓库>/simulation/Maniskill/xlerobot_kitchen/openpi_pi05/{setup_env.sh,setup_robot_server.sh,setup_client_env.sh,openpi_215abfb_xlerobot.patch,serve_real.sh,deploy_real.py,park.py,probe_robot.py} $W/
 cd $W && bash setup_robot_server.sh 2>&1 | tee bootstrap.log     # 约 10–20 分钟
 ```
 `setup_robot_server.sh` 会：装 uv（`~/.local/bin`）→ clone openpi 并切到 `215abfb217dbac7d5f1273282331b9b1866c0479` → 应用补丁 → 用 `setup_env.sh` 建 `$W/venv`（torch 2.9.1+rocm7.2.1、jax[cpu] 0.5.3、transformers 4.53.2、lerobot 0cf8648 等固定版本，并把 openpi 的 `transformers_replace` 拷进 transformers）→ 做一次 GPU 矩阵乘测试。最后一行应为 `BOOTSTRAP_DONE`，前面有 `GPU OK <显卡名>`。
@@ -86,14 +88,21 @@ md5sum $W/cache/big_vision/paligemma_tokenizer.model   # 1420adc9856720a559e8a87
 
 ### 3.4 模型
 ```bash
-huggingface-cli login                         # 私有仓库时
-huggingface-cli download wangxun1010/pi05_xlerobot_kitchen_v6
+$W/venv/bin/huggingface-cli login             # 私有仓库：先登录
+$W/venv/bin/huggingface-cli download wangxun1010/pi05_xlerobot_kitchen_v6
 ```
 `serve_real.sh` 默认从 `~/.cache/huggingface/hub/models--wangxun1010--pi05_xlerobot_kitchen_v6/snapshots/*/` 加载；别的位置用 `CKPT=<目录>`（目录里要有 `model.safetensors` 和 `assets/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`）。
+不登录时，从已下载过的机器拷贝（snapshot 里是指向 blobs 的软链接，用 `tar -h` 解引用），拷完核对 md5：
+```bash
+ssh <已有机器> 'cd ~/.cache/huggingface/hub/models--wangxun1010--pi05_xlerobot_kitchen_v6/snapshots/*/ && tar -chf - model.safetensors assets README.md' \
+  | (mkdir -p $W/ckpt_v6 && cd $W/ckpt_v6 && tar -xf -)
+md5sum $W/ckpt_v6/model.safetensors        # b264ff4a0baa70249c3db7e04ae2835d
+# 启动服务时：CKPT=$W/ckpt_v6 ./serve_real.sh
+```
 
 ### 3.5 启动并检查
 ```bash
-cd $W && (setsid nohup ./serve_real.sh > serve.log 2>&1 &)
+cd $W && (W=$W CKPT=<模型目录，默认 HF 缓存> setsid nohup ./serve_real.sh > serve.log 2>&1 &)
 grep -E "Loaded norm stats|server listening|Traceback" serve.log
 ```
 必须看到：`Loaded norm stats from .../assets/wangxun1010/xle_kitchen_pnp_v6` 和 `server listening on 0.0.0.0:8000`。
@@ -102,13 +111,15 @@ grep -E "Loaded norm stats|server listening|Traceback" serve.log
 ---
 
 ## 4. 客户端环境
-`deploy_real.py`、`park.py`、`probe_robot.py` 放到 `$W`（和 `serve_real.sh` 同一目录），在 `lerobot` 环境里运行。
-`deploy_real.py` 从 `~/project/xle_openpi/openpi/packages/openpi-client/src` 导入 `openpi_client`（不需要 pip 安装）；如果 openpi 不在这个位置，改 `main()` 里那一行 `sys.path.insert`。
+`deploy_real.py`、`park.py`、`probe_robot.py` 放在 `$W`（和 `openpi/` 同一目录）；`deploy_real.py` 从 `$W/openpi/packages/openpi-client/src` 导入 `openpi_client`（不需要 pip 安装）。
+客户端 Python（下文记作 `$PY`）二选一：
+- 已有 `lerobot` conda 环境：`PY="conda run -n lerobot --no-capture-output python"`；
+- 没有：`W=$W bash setup_client_env.sh`（在 `$W/client_venv` 装 LeRobot[feetech]、OpenCV、msgpack、websockets；不改动其他环境），然后 `PY=$W/client_venv/bin/python`。
 检查：
 ```bash
-conda activate lerobot
-python -c "import cv2, msgpack, websockets; from lerobot.motors.feetech import FeetechMotorsBus; print('ok')"
+$PY -c "import cv2, msgpack, websockets; from lerobot.motors.feetech import FeetechMotorsBus; print('ok')"
 ```
+下文的 `python deploy_real.py ...` 都指 `$PY deploy_real.py ...`。
 
 ---
 

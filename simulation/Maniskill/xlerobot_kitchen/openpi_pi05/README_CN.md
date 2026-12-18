@@ -102,3 +102,11 @@ W=$W GPUS=0,1,2,3,4,5,6,7 EXP=v6_run1 FOREACH=1 [PY=$W/openpi/.venv/bin/python] 
 
 > 已验证（2026-12-16，本机 R9700 单卡，batch 4，20 步）：权重加载、数据读取、loss 有限（0.08–0.28）、grad_norm≈2、
 > checkpoint 保存（含 `assets/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`）均正常；单卡显存峰值约 26 GB。
+
+## 真机部署（策略服务和客户端都在真机电脑上）
+- 环境：`setup_robot_server.sh`（在 `~/project/xle_openpi` 下装 openpi@215abfb + 补丁 + 与训练机相同的 torch ROCm 7.2.1；
+  分词器 `cache/big_vision/paligemma_tokenizer.model` 需从已有的机器拷贝）。
+- 服务：`serve_real.sh`（默认加载 HF 缓存里的 `wangxun1010/pi05_xlerobot_kitchen_v6`），客户端：`deploy_real.py`（`lerobot` 环境）。
+- 客户端要点（`deploy_real.py` 开头的说明）：直接读写舵机原始读数；按 v6 所用机器人的校准量程换算单位；夹爪以完全闭合读数对齐；
+  腕旋转固定在 v6 的值；先慢慢移到 v6 起始姿态；按 30 fps 执行，每组执行 `--exec-steps` 步；每步变化量有限幅。
+- 不要用 LeRobot 的 PI05Policy 加手写前后处理去跑 openpi 训练的模型：动作反归一化公式、增量动作的基准、图像缩放方式都和训练不一致。

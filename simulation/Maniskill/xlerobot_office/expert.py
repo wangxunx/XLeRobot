@@ -73,6 +73,9 @@ class HandoverConfig:
     stick_recv_margin: float = 0.012  # receiver: fixed pad 12 mm from the stick (4 mm: arm tracking error knocked it)
     recv_pitches: tuple = (25, 20, 30, 15, 35, 10, 5, 0)
     release_clear: float = 0.015  # object bottom above the box rim at release
+    # fixed pad to object side while the receiver comes down: with 4 mm it brushed the eraser (held at its
+    # other end by the giver) and turned it ~36 deg out of the planned grasp (left giver: 0/16)
+    recv_margin: float = 0.010
     recv_depth: float = 0.090  # receiver TCP depth (flat objects); fin-ray sweep on 24 box seeds: 0.072 5, 0.077 8, 0.082 7, 0.090 10
     pos_noise: float = 0.003
     final_settle_steps: int = 45  # a dropped stick keeps rocking in the cup for ~1 s
@@ -347,7 +350,7 @@ class ScriptedHandover:
         c2, ax2, _ = self.obj_centre_axis()
         e2 = 1.0 if ax2 @ y_dir >= 0 else -1.0  # +e2*ax2 points to the giver
         r = c2 - e2 * d * ax2 + noise() * [1, 1, 0]
-        tcp_r = tcp_for_width(W, 0.004, cfg.recv_depth)
+        tcp_r = tcp_for_width(W, cfg.recv_margin, cfg.recv_depth)
         yaw_rc = np.arctan2(ax2[1], ax2[0]) + np.pi / 2
         q_cur = self.q_cmd.copy()
         qr, yaw_r_g = self.solve_td(Rv, r, yaw_rc, tcp_r, q_cur)
@@ -374,14 +377,22 @@ class ScriptedHandover:
             self.reason = "receiver did not get the object"
             return False
 
-        # giver lets go and leaves
+        # giver lets go and leaves: up if the arm still reaches higher, else sideways to its own side; the
+        # jaw stays open until it is home (closing on the way back dragged the object out of the receiver's
+        # grasp whenever no "up" move was reachable: eraser with the left giver 0/16)
         qg_now = self.q_cmd.copy()
         tcp_now = (u.ik[G].fk(qg_now) * tcp_g).p
-        up = self.td_line(G, tcp_now, tcp_now + [0, 0, 0.05], yaw_gh, yaw_gh, tcp_g, qg_now)
+        away = None
+        for off in [np.array([0, 0, dz]) for dz in (0.05, 0.035, 0.02)] + [0.05 * y_dir + [0, 0, 0.01], 0.05 * y_dir]:
+            away = self.td_line(G, tcp_now, tcp_now + off, yaw_gh, yaw_gh, tcp_g, qg_now, step=0.01)
+            if away is not None:
+                break
+        self.diag["giver_retreat"] = "none" if away is None else ("up" if off[2] > 0.015 and np.linalg.norm(off[:2]) < 1e-6 else "side")
         self._run_segment({G: [qg_now]}, {G: o_}, "open")
-        if up is not None:
-            self._run_segment({G: up}, {})
-        self._run_segment({G: [q0]}, {G: c_})
+        if away is not None:
+            self._run_segment({G: away}, {}, speed=0.6)
+        self._run_segment({G: [q0]}, {})
+        self._run_segment({G: [q0]}, {G: c_}, "close")
         if not u.grasped_by(o.actor, Rv):
             self.reason = "receiver dropped the object at the handover"
             return False
@@ -553,11 +564,18 @@ class ScriptedHandover:
         # giver lets go, moves straight up and home
         qg_now = self.q_cmd.copy()
         tcp_now = (u.ik[G].fk(qg_now) * tcp_g).p
+        # open only enough to let go: a full swing of the moving jaw knocked the object out of the receiver's
+        # grasp (eraser, left giver: 9/16 dropped at the handover)
         self._run_segment({G: [qg_now]}, {G: o_}, "open")
-        q_up, _, _ = u.ik[G].solve_grasp(tcp_now + [0, 0, 0.04], qg_now, pitches_deg=(pg, pg - 5, pg - 10), tcp_local=tcp_g)
+        q_up = None
+        for dz in (0.04, 0.025):
+            q_up, _, _ = u.ik[G].solve_grasp(tcp_now + [0, 0, dz], qg_now, pitches_deg=(pg, pg - 5, pg - 10), tcp_local=tcp_g)
+            if q_up is not None:
+                break
         if q_up is not None:
             self._run_segment({G: [q_up]}, {})
-        self._run_segment({G: [q0]}, {G: c_})
+        self._run_segment({G: [q0]}, {})  # jaw open until home (see _run_flat)
+        self._run_segment({G: [q0]}, {G: c_}, "close")
         if not u.grasped_by(o.actor, Rv):
             self.reason = "receiver dropped the object at the handover"
             return False

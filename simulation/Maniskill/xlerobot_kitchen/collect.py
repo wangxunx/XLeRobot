@@ -167,7 +167,8 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
     out.mkdir(parents=True, exist_ok=True)
     env = gym.make(args.task, sim_backend="cpu", obs_mode="none", control_mode=CONTROL_MODE,
                    max_episode_steps=max_steps, reconfiguration_freq=1, num_envs=1,
-                   render_backend=args.render_backend, **plugin["make_kwargs"])
+                   render_backend=args.render_backend, **plugin["make_kwargs"],
+                   **(dict(pick_groups=args.objects.split(",")) if args.objects else {}))
     rec = EpisodeRecorder(env)
     u = env.unwrapped
     saved, attempts, reasons = 0, 0, Counter()
@@ -212,6 +213,7 @@ def main():
     ap.add_argument("--max-attempts-factor", type=int, default=5, help="stop after episodes * factor attempts")
     ap.add_argument("--attempts-per-worker", type=int, default=8, help="worker processes are recycled after this")
     ap.add_argument("--render-backend", default="none", help="no rendering needed while collecting (saves ~1.5 GB/worker)")
+    ap.add_argument("--objects", default=None, help="office tasks: comma list of pick categories (balance a dataset)")
     ap.add_argument("--arm", default="alternate", choices=["alternate", "left", "right"],
                     help="alternate by seed (balanced attempts) or force one arm, e.g. to top up the weaker one")
     args = ap.parse_args()

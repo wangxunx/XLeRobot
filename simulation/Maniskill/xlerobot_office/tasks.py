@@ -53,8 +53,10 @@ class XLeOfficeHandoverEnv(XLeRobotOfficeEnv):
     TARGET_Y = (0.13, 0.24)
     PICK_YAW_RANGE = np.pi  # flat objects: any yaw (upright glue stick: irrelevant)
 
-    def __init__(self, *args, giver="random", **kwargs):
+    def __init__(self, *args, giver="random", pick_groups=None, **kwargs):
         self.giver_mode = giver
+        if pick_groups:  # restrict the pick categories (debugging / per-object collection)
+            self.PICK_GROUPS = tuple(pick_groups)
         self.giver = "left"
         self.task_objs = {}
         self.objects_ok = True

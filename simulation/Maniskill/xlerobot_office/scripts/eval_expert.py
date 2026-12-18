@@ -46,6 +46,7 @@ def main():
     ap.add_argument("--video", type=int, default=0, help="record the first N episodes")
     ap.add_argument("--out", default="/tmp/office_expert")
     ap.add_argument("--giver", default="random")
+    ap.add_argument("--objects", default=None, help="comma list of pick categories (default: the task's)")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -55,7 +56,8 @@ def main():
         rec = k < args.video
         env = gym.make(args.env, obs_mode="rgb" if rec else "none", sim_backend="cpu", num_envs=1,
                        render_mode="rgb_array" if rec else None, render_backend="gpu" if rec else "none",
-                       control_mode="pd_joint_pos_dual_arm", background=None, giver=args.giver)
+                       control_mode="pd_joint_pos_dual_arm", background=None, giver=args.giver,
+                       pick_groups=args.objects.split(",") if args.objects else None)
         if rec:
             env = FrameRecorder(env)
         t0 = time.time()

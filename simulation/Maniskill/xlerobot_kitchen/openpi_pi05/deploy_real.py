@@ -206,6 +206,10 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="no torque / no motion: cameras + inference + logs only")
     ap.add_argument("--max-chunks", type=int, default=40)
     ap.add_argument("--exec-steps", type=int, default=15, help="actions executed per 30-step chunk (at 30 fps)")
+    ap.add_argument("--anchor", choices=["cmd", "state"], default="cmd",
+                    help="joint targets = (last commanded position | measured position at the request) + the chunk's "
+                         "delta; 'cmd' avoids the creep from the servos' steady-state error under gravity")
+    ap.add_argument("--no-frames", action="store_true", help="do not save the camera frames of every request")
     ap.add_argument("--max-step-deg", type=float, default=1.5, help="per-step joint change limit (30 fps)")
     ap.add_argument("--max-step-grip", type=float, default=4.0, help="per-step gripper change limit (0..100 units)")
     ap.add_argument("--start-seconds", type=float, default=6.0)
@@ -320,17 +324,27 @@ def main():
 
     hold_roll = {f"{s}_arm_wrist_roll": start_raw[f"{s}_arm_wrist_roll"] for s in SIDES}
     cmd = robot.read()
+    cmd.update({m: float(np.clip(v, *robot.limits[m])) for m, v in start_raw.items()})  # last ramp command
+    frames_dir = log_dir / "frames"
+    frames_dir.mkdir(exist_ok=True)
     try:
         for n in range(a.max_chunks):
             raw = robot.read()
             st = state_v6(raw)
             imgs = images()
+            base_cmd = dict(cmd)  # commanded positions at the request (anchor of the chunk's deltas)
+            if not a.no_frames:
+                for k_, im in imgs.items():
+                    cv2.imwrite(str(frames_dir / f"{n:03d}_{k_}.jpg"), cv2.cvtColor(im, cv2.COLOR_RGB2BGR),
+                                [cv2.IMWRITE_JPEG_QUALITY, 85])
             t0 = time.time()
             chunk = np.asarray(client.infer({"observation/state": st, "observation/head": imgs["head"],
                                              "observation/left_wrist": imgs["left_wrist"],
                                              "observation/right_wrist": imgs["right_wrist"], "prompt": a.task})["actions"])
             dt = time.time() - t0
-            log.write(json.dumps(dict(t=t0, chunk_i=n, state=st.tolist(), chunk=chunk[:, :12].tolist(), infer_s=dt)) + "\n")
+            log.write(json.dumps(dict(t=t0, chunk_i=n, state=st.tolist(), chunk=chunk[:, :12].tolist(), infer_s=dt,
+                                      anchor=a.anchor, raw={m: raw[m] for m in cmd if m in raw},
+                                      cmd={m: float(v) for m, v in base_cmd.items()})) + "\n")
             log.flush()
             print(f"chunk {n}: inference {dt * 1000:.0f} ms; target-state step0 {np.round(chunk[0, :12] - st[:12], 1).tolist()}")
             for k in range(min(a.exec_steps, len(chunk))):
@@ -340,7 +354,10 @@ def main():
                     base = 6 * si
                     for jj, j in enumerate(ARM[:4]):
                         m = f"{side}_arm_{j}"
-                        tgt = units.joint_raw(m, chunk[k, base + jj])
+                        if a.anchor == "cmd":  # chunk delta (target - state sent) applied to the commanded position
+                            tgt = base_cmd[m] + (chunk[k, base + jj] - st[base + jj]) * TICKS_PER_DEG
+                        else:
+                            tgt = units.joint_raw(m, chunk[k, base + jj])
                         lim = a.max_step_deg * TICKS_PER_DEG
                         goal[m] = cmd[m] + np.clip(tgt - cmd[m], -lim, lim)
                     m = f"{side}_arm_gripper"

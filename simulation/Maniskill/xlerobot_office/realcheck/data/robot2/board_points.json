@@ -1,0 +1,10 @@
+{"start": {"left": [48, 238], "right": [528, 232]},
+ "left_arm_01": {"left": [145, 222], "right": [527, 235]},
+ "left_arm_02": {"left": [140, 45], "right": [527, 235]},
+ "left_arm_03": {"left": [315, 300], "right": [527, 232]},
+ "left_arm_04": {"left": [267, 130], "right": [527, 232]},
+ "left_arm_05": {"left": [297, 330], "right": [527, 232]},
+ "right_arm_00": {"left": [180, 258], "right": [590, 85]},
+ "right_arm_02": {"left": [180, 258], "right": [410, 213]},
+ "right_arm_04": {"left": [180, 258], "right": [380, 228]},
+ "right_arm_05": {"left": [180, 258], "right": [385, 105]}}

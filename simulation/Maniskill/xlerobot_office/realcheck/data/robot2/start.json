@@ -1,0 +1,16 @@
+{
+ "left_arm_shoulder_pan": 1.8,
+ "left_arm_shoulder_lift": -98.81,
+ "left_arm_elbow_flex": 96.09,
+ "left_arm_wrist_flex": 42.99,
+ "left_arm_wrist_roll": 2.77,
+ "left_arm_gripper": 67.13,
+ "head_motor_1": -2.99,
+ "head_motor_2": 34.9,
+ "right_arm_shoulder_pan": -20.7,
+ "right_arm_shoulder_lift": -95.52,
+ "right_arm_elbow_flex": 95.96,
+ "right_arm_wrist_flex": 51.21,
+ "right_arm_wrist_roll": 2.29,
+ "right_arm_gripper": 0.21
+}

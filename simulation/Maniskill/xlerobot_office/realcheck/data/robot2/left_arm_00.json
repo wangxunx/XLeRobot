@@ -1,0 +1,35 @@
+{
+ "joints": {
+  "left_arm_shoulder_pan": 32.13,
+  "left_arm_shoulder_lift": -48.26,
+  "left_arm_elbow_flex": 49.32,
+  "left_arm_wrist_flex": 18.11,
+  "left_arm_wrist_roll": 2.86,
+  "left_arm_gripper": 0.0,
+  "head_motor_1": -2.99,
+  "head_motor_2": 34.9,
+  "right_arm_shoulder_pan": -20.7,
+  "right_arm_shoulder_lift": -95.52,
+  "right_arm_elbow_flex": 95.96,
+  "right_arm_wrist_flex": 51.21,
+  "right_arm_wrist_roll": 2.29,
+  "right_arm_gripper": 0.21
+ },
+ "joints_after_capture": {
+  "left_arm_shoulder_pan": 32.04,
+  "left_arm_shoulder_lift": -48.35,
+  "left_arm_elbow_flex": 49.32,
+  "left_arm_wrist_flex": 18.2,
+  "left_arm_wrist_roll": 2.86,
+  "left_arm_gripper": 0.0,
+  "head_motor_1": -2.99,
+  "head_motor_2": 34.9,
+  "right_arm_shoulder_pan": -20.7,
+  "right_arm_shoulder_lift": -95.52,
+  "right_arm_elbow_flex": 95.96,
+  "right_arm_wrist_flex": 51.21,
+  "right_arm_wrist_roll": 2.29,
+  "right_arm_gripper": 0.21
+ },
+ "t": 141.1
+}

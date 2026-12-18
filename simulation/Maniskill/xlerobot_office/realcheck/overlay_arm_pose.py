@@ -28,7 +28,7 @@ rows = []
 import os
 tags = os.environ.get("TAGS", "left_arm,right_arm").split(",")
 for tag in tags:
-    real = json.load(open(f"{d}/{tag}.json"))["joints"]
+    real = json.load(open(f"{d}/{tag}.json")); real = real.get("joints", real)
     q = sim_q(real, q0)
     u.agent.robot.set_qpos(q[None]); obs = u.get_obs()
     sim = obs["sensor_data"]["fetch_head"]["rgb"][0].cpu().numpy()

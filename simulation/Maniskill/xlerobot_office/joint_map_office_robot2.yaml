@@ -1,0 +1,97 @@
+# Office scene (agent xlerobot_front_finray) -> real XLeRobot 0.4.0 LeRobot keys (use_degrees=True values).
+#   joint: value = sign * (deg(q_sim) - offset_deg)     gripper: value = 100 * (q - q0_rad) / (q100_rad - q0_rad)
+#
+# Grippers: measured on BOTH robots 2026-12-18 (realcheck/read_gripper.py, 3-4 open/close cycles per gripper):
+#   closed plateaus (fin-ray fingers touching) gripper.pos 0.0-1.7, open plateaus 97.5-100, travel 127-131 deg
+#   (2.22-2.29 rad); robot1 = 10.170.36.69, robot2 = 10.170.34.20, each with its own LeRobot calibration file.
+#   Sim fin-ray fingers touch at Jaw = -0.255 rad -> one common map for all four grippers: 0 <-> -0.28 rad,
+#   100 <-> 2.00 rad (per-gripper deviation <= ~3 units). The sim jaw limit 1.7 rad = real ~87 %.
+# Arms / head: ROBOT 2 (10.170.34.20), fitted 2026-12-18 like robot 1 (joint_map_office_robot1.yaml): 12
+#   hand-held poses, wrist-camera board centres in the head image (realcheck/data/robot2/board_points.json),
+#   realcheck/fit_joint_offsets.py: reprojection RMS 127.2 px (kitchen option-A offsets) -> 11.1 px; whole-arm
+#   outlines match (realcheck/overlay_arm_pose.py).
+jaw_open_rad: 1.7
+keys:
+- key: left_arm_shoulder_pan.pos
+  sim: Rotation_2
+  kind: joint
+  sign: 1
+  offset_deg: -20.602
+- key: left_arm_shoulder_lift.pos
+  sim: Pitch_2
+  kind: joint
+  sign: 1
+  offset_deg: -13.165
+- key: left_arm_elbow_flex.pos
+  sim: Elbow_2
+  kind: joint
+  sign: 1
+  offset_deg: -5.353
+- key: left_arm_wrist_flex.pos
+  sim: Wrist_Pitch_2
+  kind: joint
+  sign: 1
+  offset_deg: 3.289
+- key: left_arm_wrist_roll.pos
+  sim: Wrist_Roll_2
+  kind: joint
+  sign: 1
+  offset_deg: -87.074
+- key: left_arm_gripper.pos
+  sim: Jaw_2
+  kind: gripper
+  q0_rad: -0.28
+  q100_rad: 2.00
+- key: right_arm_shoulder_pan.pos
+  sim: Rotation
+  kind: joint
+  sign: 1
+  offset_deg: 31.861
+- key: right_arm_shoulder_lift.pos
+  sim: Pitch
+  kind: joint
+  sign: 1
+  offset_deg: -0.022
+- key: right_arm_elbow_flex.pos
+  sim: Elbow
+  kind: joint
+  sign: 1
+  offset_deg: -16.339
+- key: right_arm_wrist_flex.pos
+  sim: Wrist_Pitch
+  kind: joint
+  sign: 1
+  offset_deg: 6.262
+- key: right_arm_wrist_roll.pos
+  sim: Wrist_Roll
+  kind: joint
+  sign: 1
+  offset_deg: -77.453
+- key: right_arm_gripper.pos
+  sim: Jaw
+  kind: gripper
+  q0_rad: -0.28
+  q100_rad: 2.00
+- key: head_motor_1.pos
+  sim: head_pan_joint
+  kind: joint
+  sign: -1
+  offset_deg: -1.606
+- key: head_motor_2.pos
+  sim: head_tilt_joint
+  kind: joint
+  sign: 1
+  offset_deg: 11.575
+- key: x.vel
+  sim: base_forward
+  kind: base
+- key: y.vel
+  sim: base_lateral
+  kind: base
+- key: theta.vel
+  sim: base_yaw
+  kind: base
+cameras:
+  fetch_head: head
+  fetch_left_arm_camera: left_wrist
+  fetch_right_arm_camera: right_wrist

@@ -295,7 +295,7 @@ index 0000000..bac9a4c
 +        rest = np.zeros(actions.shape[:-1] + (ROBOT_DIMS - ARM_DIMS,), dtype=actions.dtype)  # head, base
 +        return {"actions": np.concatenate([actions, rest], axis=-1)}
 diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
-index 4ca47e1..ce37343 100644
+index 4ca47e1..d68f819 100644
 --- a/src/openpi/training/config.py
 +++ b/src/openpi/training/config.py
 @@ -5,6 +5,7 @@ from collections.abc import Sequence
@@ -383,7 +383,7 @@ index 4ca47e1..ce37343 100644
  
      lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
      optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
-@@ -762,6 +819,81 @@ _CONFIGS = [
+@@ -762,6 +819,117 @@ _CONFIGS = [
          num_train_steps=30_000,
      ),
      #
@@ -416,6 +416,42 @@ index 4ca47e1..ce37343 100644
 +        # Frozen params: see pi05_xlerobot_kitchen. Keep them frozen on any GPU: layer 17's post-attention
 +        # path and the final norm get no gradient, so unfreezing them breaks DDP with
 +        # find_unused_parameters=False. On 64+ GB GPUs pass --pytorch-optimizer-foreach (faster step).
++        pytorch_freeze_patterns=(
++            "lm_head", "embed_tokens",
++            "language_model.layers.17.self_attn.o_proj", "language_model.layers.17.mlp",
++            "language_model.layers.17.post_attention_layernorm", "language_model.norm",
++        ),
++        pytorch_ddp_find_unused_parameters=False,
++        pytorch_optimizer_foreach=False,
++        num_train_steps=30_000,
++        num_workers=16,
++    ),
++    TrainConfig(
++        name="pi05_xlerobot_office_marker_v4",
++        # XLeRobot 0.4.0 office sim data v4: bimanual marker handover (right arm gives, left arm receives, then
++        # puts it into the pen cup or the storage box), 1000 episodes / 717k frames, 3DGS office background,
++        # robot 1 joint map (LeRobot use_degrees units), joint ranges within robot 1's calibration.
++        # Hugging Face dataset wangxun1010/xle_office_marker_handover_v4 (tag v2.1), loaded from
++        # $HF_LEROBOT_HOME/wangxun1010/xle_office_marker_handover_v4 or downloaded on first use.
++        # Same model / inputs (3 cameras, 12 arm dims, delta joint actions) and hyper-parameters as
++        # pi05_xlerobot_kitchen_v6; 30k steps x batch 32 ~ 1.3 passes over the data.
++        model=pi0_config.Pi0Config(pi05=True, action_horizon=30, pytorch_compile_mode=None),
++        data=LeRobotXLeRobotDataConfig(
++            repo_id="wangxun1010/xle_office_marker_handover_v4",
++            base_config=DataConfig(prompt_from_task=True),
++            min_quantile_range=2.0,
++        ),
++        batch_size=32,
++        lr_schedule=_optimizer.CosineDecaySchedule(
++            warmup_steps=1_000,
++            peak_lr=5e-5,
++            decay_steps=30_000,
++            decay_lr=5e-6,
++        ),
++        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
++        ema_decay=None,
++        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++        pytorch_weight_path=os.environ.get("XLE_PI05_BASE_PYTORCH", "/home/xunwang2/project/xle_pi05/checkpoints/pi05_base_pytorch_bf16"),
 +        pytorch_freeze_patterns=(
 +            "lm_head", "embed_tokens",
 +            "language_model.layers.17.self_attn.o_proj", "language_model.layers.17.mlp",

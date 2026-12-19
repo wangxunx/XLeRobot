@@ -103,6 +103,34 @@ W=$W GPUS=0,1,2,3,4,5,6,7 EXP=v6_run1 FOREACH=1 [PY=$W/openpi/.venv/bin/python] 
 > 已验证（2026-12-16，本机 R9700 单卡，batch 4，20 步）：权重加载、数据读取、loss 有限（0.08–0.28）、grad_norm≈2、
 > checkpoint 保存（含 `assets/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json`）均正常；单卡显存峰值约 26 GB。
 
+## 配置 `pi05_xlerobot_office_marker_v4`（办公室：白板笔双臂交接）
+- 数据集 `wangxun1010/xle_office_marker_handover_v4`（Hugging Face，**私有**，tag `v2.1`）：1000 条、71.7 万帧、30 fps、约 5 GB。
+  - 任务：右手拿起白板笔并让它竖直下垂，左手从侧面接住，再放进笔筒（500 条）或收纳盒（500 条）；语言指令有 6 种说法。
+  - 来源：`simulation/Maniskill/xlerobot_office`（3DGS 办公室背景、fin-ray 夹爪），关节单位为 LeRobot `use_degrees=True`，用 **1 号机**的关节映射（`joint_map_office_robot1.yaml`）。
+  - 仿真的关节限位取自 1 号机的标定范围（`xlerobot_office/real_joint_limits.yaml`），全部帧都在 1 号机可执行范围内
+    （`xlerobot_office/scripts/check_real_feasibility.py` 检查过）。
+- 模型、输入（三路相机、12 维关节）、增量动作、超参、冻结参数都和 `pi05_xlerobot_kitchen_v6` 相同；30k 步 × batch 32 约为数据的 1.3 遍。
+- 归一化统计量随仓库提供：`norm_stats/pi05_xlerobot_office_marker_v4/wangxun1010/xle_office_marker_handover_v4/norm_stats.json`
+  （5 万帧采样；两只手腕的旋转在数据里几乎不变，按 `min_quantile_range=2.0` 放宽）。
+
+### 在另一台机器上训练（步骤同上面 v6 的 1–5 步，只替换数据集和配置名）
+```bash
+W=/data/xle_pi05; R=<XLeRobot 仓库>/simulation/Maniskill/xlerobot_kitchen/openpi_pi05
+# 1. 代码与环境：同 v6 第 1 步（openpi@215abfb + 本目录补丁；补丁里已含本配置）
+# 2. 数据集（私有仓库，先登录有权限的账户）
+huggingface-cli login
+huggingface-cli download wangxun1010/xle_office_marker_handover_v4 --repo-type dataset --revision v2.1     --local-dir $W/lerobot/wangxun1010/xle_office_marker_handover_v4
+# 3. 基座权重：同 v6 第 3 步（pi05_base 的 PyTorch bf16 权重，两个配置通用）
+# 4. 归一化统计量
+mkdir -p $W/openpi/assets && cp -r $R/norm_stats/pi05_xlerobot_office_marker_v4 $W/openpi/assets/
+# 5. 训练
+W=$W GPUS=0,1,2,3,4,5,6,7 EXP=office_v4_run1 CONFIG=pi05_xlerobot_office_marker_v4 [FOREACH=1] [PY=$W/openpi/.venv/bin/python]     $R/run_train_dc.sh 2>&1 | tee $W/office_v4_run1.log
+```
+- checkpoint 在 `$W/checkpoints/train/pi05_xlerobot_office_marker_v4/<EXP>/<step>/`。
+- 读视频用 pyav（`setup_env.sh` 已卸掉 torchcodec；uv 环境若报 `libnvrtc` 之类的 torchcodec 错误，同样卸掉 torchcodec 即可）。
+- 真机部署：`deploy_real.py` 目前按厨房 v6 的起始姿态和腕部设置写，办公室模型上真机前需要单独适配
+  （起始姿态、头部角度、1 号机关节映射），2 号机还需按它的标定范围复核。
+
 ## 真机部署（策略服务和客户端都在真机电脑上）
 完整步骤、原理和踩过的坑见 **[DEPLOY_REAL_CN.md](DEPLOY_REAL_CN.md)**（给新电脑 / 新机器人配置时按它做）。
 - 环境：`setup_robot_server.sh`（在 `~/project/xle_openpi` 下装 openpi@215abfb + 补丁 + 与训练机相同的 torch ROCm 7.2.1；

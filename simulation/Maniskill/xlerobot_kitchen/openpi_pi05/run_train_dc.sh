@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# pi0.5 fine-tuning on XLeRobot kitchen v6 on a datacenter node (NVIDIA CUDA or AMD Instinct ROCm).
+# pi0.5 fine-tuning on XLeRobot sim data (kitchen v6, office marker v4) on a datacenter node (NVIDIA CUDA or AMD Instinct ROCm).
 #   W=<work dir holding openpi/ venv/ checkpoints/> GPUS=0,1,2,3,4,5,6,7 EXP=<run name> ./run_train_dc.sh
-# Optional: CONFIG (pi05_xlerobot_kitchen_v6) STEPS (30000) BATCH (global, 32) NW (data workers/rank, 8)
+# Optional: CONFIG (pi05_xlerobot_kitchen_v6 | pi05_xlerobot_office_marker_v4) STEPS (30000) BATCH (global, 32) NW (data workers/rank, 8)
 #           SAVE (2000) KEEP (10000) FOREACH=1 (AdamW foreach: faster, needs ~64+ GB/GPU) WANDB=1
 #           PY (python of the openpi env, default $W/venv/bin/python; uv users: $W/openpi/.venv/bin/python)
 # Re-run the same command to resume from the latest checkpoint.
@@ -19,8 +19,8 @@ export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1} TOKENIZERS_PARALLELISM=false
 # set exactly one visibility variable: the HIP runtime honours both, and setting both filters twice
 if command -v nvidia-smi >/dev/null; then export CUDA_VISIBLE_DEVICES=$GPUS; unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES
 else export HIP_VISIBLE_DEVICES=$GPUS; unset CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES; fi
-NS=assets/$CONFIG/wangxun1010/xle_kitchen_pnp_v6/norm_stats.json
-[ -f "$NS" ] || { echo "missing $NS (copy openpi_pi05/norm_stats/... or run compute_norm_stats.py)"; exit 1; }
+NS=$(ls assets/$CONFIG/*/*/norm_stats.json 2>/dev/null | head -1)  # assets/<config>/<hf user>/<dataset>/
+[ -n "$NS" ] || { echo "missing assets/$CONFIG/<repo_id>/norm_stats.json (copy openpi_pi05/norm_stats/$CONFIG or run compute_norm_stats.py)"; exit 1; }
 [ -f "$XLE_PI05_BASE_PYTORCH/model.safetensors" ] || { echo "missing $XLE_PI05_BASE_PYTORCH/model.safetensors"; exit 1; }
 N=$(echo $GPUS | tr ',' '\n' | grep -c .)
 CK=$W/checkpoints/train/$CONFIG/$EXP

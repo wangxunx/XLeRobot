@@ -170,6 +170,7 @@ def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripp
         src = replace_arms(src, SO101_PAN_AXES, T_FIXEDJAW_GRIPPERLINK, materials={"3d_printed": "white", "sts3215": "motor"})
     if finray:
         src = _finray_collisions(src)
+        src = _real_joint_limits(src)
     out_dir.mkdir(parents=True, exist_ok=True)
     urdf = out_dir / "xlerobot_front.urdf"
     # many worker processes import this concurrently: write atomically and only on change,
@@ -184,6 +185,24 @@ def build_front_urdf(mount: dict = ARM_MOUNT, out_dir: Path | None = None, gripp
             except FileExistsError:
                 pass
     return str(urdf)
+
+
+REAL_LIMITS = HERE.parent / "xlerobot_office/real_joint_limits.yaml"
+
+
+def _real_joint_limits(src: str) -> str:
+    """Arm joint limits of the real robots (xlerobot_office/real_joint_limits.yaml, made from their LeRobot
+    calibration ranges by xlerobot_office/realcheck/real_joint_limits.py): the stock SO-101 limits let the
+    office expert roll a wrist to 206 deg where the real servo stops at 92."""
+    if not REAL_LIMITS.exists():
+        return src
+    import yaml
+
+    for joint, (lo, hi) in yaml.safe_load(REAL_LIMITS.read_text())["joints_deg"].items():
+        pat = re.compile(rf'(<joint name="{joint}"[^>]*>.*?<limit[^>]*?)lower="[^"]*" upper="[^"]*"', re.S)
+        src, n = pat.subn(lambda m: m.group(1) + f'lower="{np.radians(lo):.5f}" upper="{np.radians(hi):.5f}"', src, count=1)
+        assert n == 1, joint
+    return src
 
 
 def _atomic_write(path: Path, text: str):

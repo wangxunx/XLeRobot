@@ -1,0 +1,34 @@
+source:
+- realcheck/data/robot1/calibration.json + joint_map_office_robot1.yaml
+margin_deg: 5.0
+joints_deg:
+  Elbow:
+  - -96.83
+  - 77.91
+  Elbow_2:
+  - -96.83
+  - 73.23
+  Pitch:
+  - -100.0
+  - 51.88
+  Pitch_2:
+  - -100.0
+  - 75.92
+  Rotation:
+  - -52.39
+  - 76.68
+  Rotation_2:
+  - -68.17
+  - 66.54
+  Wrist_Pitch:
+  - -82.15
+  - 87.1
+  Wrist_Pitch_2:
+  - -92.38
+  - 95.0
+  Wrist_Roll:
+  - -144.79
+  - 28.68
+  Wrist_Roll_2:
+  - -143.48
+  - 26.12

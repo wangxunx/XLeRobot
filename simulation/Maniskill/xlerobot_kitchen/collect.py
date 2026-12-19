@@ -193,6 +193,8 @@ def worker(args, wid: int, quota: int, seed_start: int, n_workers: int, queue):
             save_episode(out / f"ep_{seed:07d}.h5", args.task, seed, rec.actions, rec.states, arm)
             meta = dict(seed=int(seed), task=args.task, steps=int(steps), forced_arm=arm,
                         reset_options={plugin["side_key"]: arm}, **u.episode_metadata())
+            if args.objects:  # to_lerobot rebuilds the scene with the same pick group
+                meta["pick_groups"] = args.objects.split(",")
             with open(out / "meta.jsonl", "a") as f:
                 f.write(json.dumps(meta) + "\n")
             saved += 1

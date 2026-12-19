@@ -218,17 +218,26 @@ def worker(args, jobs, task_index, queue, render_device):
     envs = {}
     out = Path(args.out)
     for ep_index, ep in jobs:
-        if ep["env_id"] not in envs:
+        # office episodes collected with collect.py --objects were built from that pick group: rebuild the
+        # same one (else the rendered object can differ from the simulated one, e.g. a marker drawn where
+        # the eraser was handed over). Old metas lack "pick_groups": use the recorded pick category.
+        groups = None
+        if ep["env_id"].startswith("XLeOffice-"):
+            groups = ep["meta"].get("pick_groups") or [ep["meta"]["objects"]["pick"]["category"]]
+        key = (ep["env_id"], tuple(groups or ()))
+        if key not in envs:
             # office: sim robot / objects composited over the 3DGS office (needs depth + segmentation and
             # the gs/server.py render server); background="none" renders the plain sim
             is_office = ep["env_id"].startswith("XLeOffice-")
             extra = dict(background=None if args.background == "none" else "gs") if is_office else {}
-            envs[ep["env_id"]] = gym.make(
+            if groups:
+                extra["pick_groups"] = list(groups)
+            envs[key] = gym.make(
                 ep["env_id"], sim_backend="cpu", control_mode="pd_joint_pos_dual_arm",
                 obs_mode="rgb+depth+segmentation" if extra.get("background") == "gs" else "rgb",
                 reconfiguration_freq=1, render_backend=render_device,
                 sensor_configs=_robot_mod().sensor_overrides({cam: (w, h) for cam, (h, w) in sizes.items()}), **extra)
-        env = envs[ep["env_id"]]
+        env = envs[key]
         u = env.unwrapped
         jm.jaw_lower = float(getattr(u.agent, "jaw_lower", 0.0))
         with h5py.File(ep["h5"], "r") as f:
@@ -237,6 +246,9 @@ def worker(args, jobs, task_index, queue, render_device):
         forced = ep["meta"].get("forced_arm")
         opts = ep["meta"].get("reset_options") or (dict(arm=forced) if forced else None)
         env.reset(seed=ep["seed"], options=opts)
+        if groups:  # the rebuilt pick object must be the simulated one
+            got, want = u.task_objs["pick"].model, ep["meta"]["objects"]["pick"]["model"]
+            assert got == want, f"seed {ep['seed']}: rebuilt pick {got} != collected {want}"
         composite = getattr(u, "background", None) == "gs"
         T = len(actions)
         frames = {cam: [] for cam in jm.cameras}

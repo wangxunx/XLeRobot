@@ -127,6 +127,19 @@ def add_proxy_collision(builder, kind: str, size, wall=0.005):
         raise ValueError(kind)
 
 
+NOJIG_BEIGE = (0.86, 0.80, 0.69)  # IKEA NOJIG organiser, plastic/beige (the real storage box)
+NOJIG_SHARE = 0.75  # episodes with the NOJIG look; the rest keep the RoboTwin plastic boxes
+
+
+def add_open_box_visual(builder, size, wall, material) -> None:
+    """Thin-walled open box (bottom + 4 walls), outer size ``size``, standing on z = 0."""
+    sx, sy, sz = size
+    builder.add_box_visual(sapien.Pose([0, 0, wall / 2]), half_size=[sx / 2, sy / 2, wall / 2], material=material)
+    for sgn in (-1, 1):
+        builder.add_box_visual(sapien.Pose([sgn * (sx - wall) / 2, 0, sz / 2]), half_size=[wall / 2, sy / 2, sz / 2], material=material)
+        builder.add_box_visual(sapien.Pose([0, sgn * (sy - wall) / 2, sz / 2]), half_size=[sx / 2 - wall, wall / 2, sz / 2], material=material)
+
+
 def add_tube(builder, radius, height, wall, bottom, n=24, material=None, visual=True, collision=True):
     """Open cylinder (pen cup): ``n`` wall boards + a bottom disc, outer radius ``radius``."""
     m = CONTAINER_FRICTION
@@ -158,6 +171,17 @@ def build_object(scene, name: str, category: str, rng: np.random.RandomState, id
     b = scene.create_actor_builder()
     if category in ("marker", "eraser", "storage_box"):
         v = int(rng.choice(robotwin_variants(category)))
+        if category == "storage_box":
+            # Most episodes show the real box: IKEA NOJIG 15x20x5 cm, beige. Drawn from a generator derived
+            # from (not advancing) ``rng``, so every other random choice of the episode -- and of episodes
+            # collected before this was added -- stays the same; only the looks change.
+            looks = np.random.RandomState(int(rng.get_state()[1][:4].sum() % (2**31)))
+            if looks.rand() < NOJIG_SHARE:
+                size = SIZE[category]
+                tone = np.clip(np.asarray(NOJIG_BEIGE) + looks.uniform(-0.03, 0.03, 3), 0, 1)
+                add_open_box_visual(b, size, wall=0.002, material=_mat(tone, looks.uniform(0.45, 0.7)))
+                add_proxy_collision(b, ROBOTWIN_MODELS[category][2], size)
+                return _finish(b, scene, name, category, "procedural/nojig_beige", idx)
         size = SIZE[category]
         add_robotwin_visual(b, category, v, size)
         add_proxy_collision(b, ROBOTWIN_MODELS[category][2], size)

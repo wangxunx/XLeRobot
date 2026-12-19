@@ -59,8 +59,7 @@ class ContactMonitor(gym.Wrapper):
             arm = [x.removesuffix("_2") in ARM_LINKS for x in n]
             if not any(arm) or any(x.endswith("_pick") for x in n):
                 continue
-            if all(arm) and n[0].endswith("_2") == n[1].endswith("_2"):
-                continue  # same arm
+            # same-arm pairs count too: PhysX already drops jointed (adjacent) links, so these are self-collisions
             imp = sum(float(np.linalg.norm(p.impulse)) for p in c.points)
             if imp > self.min_impulse:
                 # collision shape index on the link (Fixed_Jaw: 0 stock, 1 finger, 2 printed body, 3 wrist camera)
@@ -69,6 +68,28 @@ class ContactMonitor(gym.Wrapper):
                 key = "|".join(sorted(n))
                 self.pairs[key] = round(max(self.pairs.get(key, 0.0), imp), 4)
                 self.first.setdefault(key, self.n)
+        return out
+
+
+class JointTravel(gym.Wrapper):
+    """Motion complexity: summed |joint change| (deg) of each arm's wrist roll and of all its joints."""
+
+    ROLL = {"right": "Wrist_Roll", "left": "Wrist_Roll_2"}
+
+    def __init__(self, env):
+        super().__init__(env)
+        self.q, self.roll, self.total = None, {}, {}
+
+    def step(self, a):
+        out = self.env.step(a)
+        u = self.env.unwrapped
+        q = u.agent.robot.get_qpos()[0].cpu().numpy()
+        if self.q is not None:
+            for arm, ik in u.ik.items():
+                dq = np.degrees(np.abs(q[ik.qidx] - self.q[ik.qidx]))
+                self.roll[arm] = self.roll.get(arm, 0.0) + float(dq[-1])
+                self.total[arm] = self.total.get(arm, 0.0) + float(dq.sum())
+        self.q = q
         return out
 
 
@@ -94,6 +115,7 @@ def main():
                        render_mode="rgb_array" if rec else None, render_backend="gpu" if rec else "none",
                        control_mode="pd_joint_pos_dual_arm", background=None, giver=args.giver,
                        pick_groups=args.objects.split(",") if args.objects else None)
+        env = trav = JointTravel(env)
         if args.contacts:
             env = mon = ContactMonitor(env)
         if rec:
@@ -108,6 +130,7 @@ def main():
         stats[reason] += 1
         row = dict(seed=seed, ok=ok, reason=reason, steps=steps, secs=round(time.time() - t0, 1), giver=meta["giver"],
                    obj=meta["objects"]["pick"]["category"], diag=ex.diag)
+        row["travel"] = {a: dict(roll=round(trav.roll.get(a, 0)), all=round(trav.total.get(a, 0))) for a in ("left", "right")}
         if args.contacts:
             # with the expert segment running at the first contact
             seg = lambda n: max((m for m in ex.marks if m[0] < n), default=(0, "?"))[1]  # noqa: E731
